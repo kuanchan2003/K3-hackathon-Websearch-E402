@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Bot, RotateCcw, Send } from "lucide-react";
+import {
+  Bot,
+  FileQuestion,
+  ListChecks,
+  RotateCcw,
+  Send,
+  Sparkles,
+} from "lucide-react";
 
 import { PDF_PAGE_MIME } from "../constants/dragTypes";
 import {
@@ -14,9 +21,26 @@ const enableDebugPanel = import.meta.env.VITE_ENABLE_DEBUG_PANEL === "true";
 const WELCOME_MESSAGE = {
   role: "assistant",
   content:
-    "Xin chào! Bạn có thể nhập câu hỏi, kéo một trang PDF hoặc bôi đen văn bản để hỏi Tutor.",
+    "**Xin chào, mình là VLearn Tutor.**\n\nMình sẽ giúp bạn hiểu sâu tài liệu, luôn kèm nguồn và đúng ngữ cảnh trang đang học.",
   localOnly: true,
 };
+const STARTER_PROMPTS = [
+  {
+    icon: Sparkles,
+    label: "Tóm tắt nội dung chính",
+    prompt: "Hãy tóm tắt những ý chính trong tài liệu này.",
+  },
+  {
+    icon: FileQuestion,
+    label: "Giải thích trang hiện tại",
+    prompt: "Hãy giải thích nội dung quan trọng ở trang hiện tại.",
+  },
+  {
+    icon: ListChecks,
+    label: "Tạo câu hỏi ôn tập",
+    prompt: "Hãy tạo 5 câu hỏi giúp tôi ôn tập nội dung tài liệu.",
+  },
+];
 
 function createSessionId() {
   if (globalThis.crypto?.randomUUID) return `web_${crypto.randomUUID()}`;
@@ -284,7 +308,7 @@ export default function ChatPanel({
   }
 
   function handleKeyDown(event) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       handleSend();
     }
@@ -304,8 +328,11 @@ export default function ChatPanel({
             <Bot size={20} />
           </div>
           <div>
-            <h2>VLearn Tutor</h2>
-            <p>Trợ lý học tập theo ngữ cảnh</p>
+            <div className="chat-title">
+              <h2>AI Tutor</h2>
+              <span className="online-dot" aria-hidden="true" />
+            </div>
+            <p>Dựa trên tài liệu khóa học</p>
           </div>
         </div>
         <button
@@ -320,7 +347,13 @@ export default function ChatPanel({
         </button>
       </header>
 
-      <div className="messages" ref={listRef}>
+      <div
+        className="messages"
+        ref={listRef}
+        role="log"
+        aria-live="polite"
+        aria-busy={loading}
+      >
         {messages.map((message, index) => (
           <ChatMessage
             key={`${message.role}-${message.requestId || index}`}
@@ -330,16 +363,50 @@ export default function ChatPanel({
             showDebug={enableDebugPanel}
           />
         ))}
-        {loading && (
+        {messages.length === 1 && !loading && (
+          <div className="prompt-starters">
+            <span>Gợi ý bắt đầu</span>
+            <div>
+              {STARTER_PROMPTS.map(({ icon: Icon, label, prompt }) => (
+                <button
+                  type="button"
+                  key={label}
+                  onClick={() => {
+                    setInput(prompt);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <Icon size={16} />
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {loading && !messages.some((message) => message.consentLoading) && (
           <article className="chat-message assistant">
-            <div className="message-bubble">
-              <p className="message-status">Đang xử lý yêu cầu...</p>
+            <div className="message-avatar" aria-hidden="true">
+              <Bot size={15} />
+            </div>
+            <div className="message-bubble loading-bubble">
+              <div className="typing-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+              <p className="message-status">Đang tìm trong tài liệu...</p>
             </div>
           </article>
         )}
       </div>
 
-      {isOver && <div className="drop-hint">Thả trang PDF vào đây</div>}
+      {isOver && (
+        <div className="drop-hint">
+          <FileQuestion size={26} />
+          <strong>Thả trang vào Tutor</strong>
+          <span>Mình sẽ dùng trang này làm ngữ cảnh trả lời.</span>
+        </div>
+      )}
       {error && <div className="inline-error">{error}</div>}
 
       <div className="composer">
@@ -353,29 +420,37 @@ export default function ChatPanel({
         <label htmlFor="chat-input" className="sr-only">
           Câu hỏi cho Tutor
         </label>
-        <textarea
-          ref={inputRef}
-          id="chat-input"
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder={
-            attachment
-              ? "Hỏi về nội dung đã gắn..."
-              : "Nhập câu hỏi cho Tutor..."
-          }
-          rows={3}
-        />
-        <button
-          className="send-button"
-          onClick={handleSend}
-          disabled={!input.trim() || loading}
-          aria-label="Gửi câu hỏi"
-          title="Gửi câu hỏi"
-        >
-          <Send size={18} />
-          Gửi
-        </button>
+        <div className="composer-box">
+          <textarea
+            ref={inputRef}
+            id="chat-input"
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              attachment
+                ? "Hỏi về nội dung đã gắn..."
+                : "Hỏi bất cứ điều gì về tài liệu..."
+            }
+            rows={2}
+          />
+          <div className="composer-footer">
+            <span>Enter để gửi · Shift + Enter để xuống dòng</span>
+            <button
+              className="send-button"
+              onClick={handleSend}
+              disabled={!input.trim() || loading}
+              aria-label="Gửi câu hỏi"
+              title="Gửi câu hỏi"
+            >
+              <Send size={17} />
+              <span>Gửi</span>
+            </button>
+          </div>
+        </div>
+        <p className="composer-disclaimer">
+          Câu trả lời có thể chưa hoàn hảo — hãy kiểm tra lại nguồn trích dẫn.
+        </p>
       </div>
     </aside>
   );

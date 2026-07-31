@@ -45,6 +45,18 @@ def _disable_external_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
         ),
         (
+            "d1-slide-hackathon.pdf",
+            15,
+            "Attention: mỗi từ được “nhìn sang” những từ quan trọng khác",
+            (
+                "Chủ động “quay đầu” nhìn lại các token trước đó trong câu",
+                "Đây chính là chữ T trong GPT — và là lý do model hiểu ngữ cảnh "
+                "tốt hơn hẳn các thế hệ trước",
+                "Video minh họa: Attention in transformers, step-by-step - "
+                "3Blue1Brown",
+            ),
+        ),
+        (
             "d2-slide-hackathon.pdf",
             27,
             "Problem Statement cho hệ thống AI",
@@ -118,6 +130,10 @@ def test_real_slide_layout_text_is_clean_and_indexed(
     assert "AI IN ACTION" not in normalized_lines
     assert "HACKATHON" not in normalized_lines
     assert "AI IN ACTION - HACKATHON" not in indexed_text.upper()
+    assert "ĐâychínhlàchữT" not in clean_text
+    assert "ĐâychínhlàchữT" not in indexed_text
+    assert "ACTION IN" not in clean_text.upper()
+    assert "ACTION IN" not in indexed_text.upper()
 
 
 def test_exact_watermark_filter_preserves_other_rotated_slide_labels() -> None:

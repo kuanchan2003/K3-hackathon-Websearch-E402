@@ -11,7 +11,6 @@ export default function PdfWorkspace({
   currentDocument,
   onSelectFile,
   uploading,
-  uploadInputRef,
   onActivePageChange,
   onAttachPage,
   contextAttachment,
@@ -27,6 +26,7 @@ export default function PdfWorkspace({
   const [color, setColor] = useState("#2563eb");
   const [strokeWidth, setStrokeWidth] = useState(4);
   const [zoom, setZoom] = useState(1);
+  const [availableWidth, setAvailableWidth] = useState(760);
   const [loadError, setLoadError] = useState("");
   const [highlightedPage, setHighlightedPage] = useState(null);
   const { getStrokes, addStroke, undoPage, clearPage, eraseNearPoint } = usePageAnnotations(currentDocument?.document_id);
@@ -41,6 +41,16 @@ export default function PdfWorkspace({
   useEffect(() => {
     onActivePageChange?.(currentPage);
   }, [currentPage, onActivePageChange]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || typeof ResizeObserver === "undefined") return undefined;
+    const updateWidth = () => setAvailableWidth(root.clientWidth);
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [currentDocument?.document_id]);
 
   useEffect(() => {
     if (jumpToPageRequest?.pageNumber) {
@@ -115,7 +125,8 @@ export default function PdfWorkspace({
     );
   }
 
-  const pageWidth = Math.round(720 * zoom);
+  const fittedPageWidth = Math.min(720, Math.max(240, availableWidth - 48));
+  const pageWidth = Math.round(fittedPageWidth * zoom);
   function jumpToPage(pageNumber) {
     if (!scrollRef.current || !pageCount) return;
     const nextPage = Math.min(Math.max(pageNumber, 1), pageCount);
@@ -139,7 +150,6 @@ export default function PdfWorkspace({
         setZoom={setZoom}
         currentPage={currentPage}
         pageCount={pageCount}
-        onImport={() => uploadInputRef.current?.click()}
         onUndo={() => undoPage(currentPage)}
         onClear={() => clearPage(currentPage)}
         onPreviousPage={() => jumpToPage(currentPage - 1)}
@@ -150,7 +160,13 @@ export default function PdfWorkspace({
       {loadError && <div className="workspace-error">{loadError}</div>}
 
       <div className="pdf-scroll" ref={scrollRef}>
-        {pdfLoading && <div className="pdf-loading">Đang tải tài liệu PDF...</div>}
+        {pdfLoading && (
+          <div className="pdf-loading" role="status" aria-live="polite">
+            <span className="loading-spinner" aria-hidden="true" />
+            <strong>Đang mở tài liệu</strong>
+            <span>Vui lòng chờ trong giây lát...</span>
+          </div>
+        )}
         {!pdfLoading && pdfUrl && (
           <Document
             file={pdfUrl}

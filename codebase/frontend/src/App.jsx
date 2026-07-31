@@ -1,4 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  BookOpenCheck,
+  CheckCircle2,
+  FileText,
+  LoaderCircle,
+  MessageSquareText,
+  Upload,
+} from "lucide-react";
 
 import ChatPanel from "./components/ChatPanel";
 import PdfWorkspace from "./components/PdfWorkspace";
@@ -30,11 +39,27 @@ function initialChatWidth() {
   return clampChatWidth(preferred);
 }
 
-function documentStatusText(documentStatus) {
-  if (!documentStatus) return "";
-  if (documentStatus.index_status === "ACTIVE") return "Tài liệu đã sẵn sàng";
-  if (documentStatus.index_status === "FAILED") return "Xử lý tài liệu thất bại";
-  return "Đang xử lý tài liệu...";
+function documentStatusMeta(documentStatus) {
+  if (!documentStatus) return null;
+  if (documentStatus.index_status === "ACTIVE") {
+    return {
+      label: "Sẵn sàng",
+      tone: "success",
+      icon: <CheckCircle2 size={15} />,
+    };
+  }
+  if (documentStatus.index_status === "FAILED") {
+    return {
+      label: "Xử lý thất bại",
+      tone: "danger",
+      icon: <AlertCircle size={15} />,
+    };
+  }
+  return {
+    label: "Đang xử lý",
+    tone: "loading",
+    icon: <LoaderCircle className="spin" size={15} />,
+  };
 }
 
 export default function App() {
@@ -47,6 +72,7 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [mobileView, setMobileView] = useState("document");
   const [chatWidth, setChatWidth] = useState(initialChatWidth);
   const uploadInputRef = useRef(null);
   const resizeHandlersRef = useRef(null);
@@ -112,7 +138,10 @@ export default function App() {
     async function poll() {
       try {
         const next = await getDocumentStatus(currentDocument.document_id);
-        if (!cancelled) setDocumentStatus(next);
+        if (!cancelled) {
+          setDocumentStatus(next);
+          if (next.index_status === "ACTIVE") setStatus("");
+        }
       } catch {
         if (!cancelled) setDocumentStatus(null);
       }
@@ -188,10 +217,12 @@ export default function App() {
   }
 
   const maximumChatWidth = clampChatWidth(window.innerWidth);
+  const statusMeta = documentStatusMeta(documentStatus);
 
   return (
     <main
       className="app-shell"
+      data-mobile-view={mobileView}
       style={{ "--chat-panel-width": `${chatWidth}px` }}
     >
       <input
@@ -201,20 +232,22 @@ export default function App() {
         onChange={handleSelectFile}
         hidden
       />
-      <section className="main-area">
-        <div className="workspace-header">
-          <div>
-            <h1>VLearn Tutor</h1>
-            <p>Đọc PDF, ghi chú và hỏi Tutor theo đúng trang bạn gắn.</p>
-            {documentStatus && (
-              <p className="doc-status">
-                {documentStatusText(documentStatus)}
-              </p>
-            )}
+      <header className="app-header">
+        <div className="workspace-brand">
+          <div className="brand-mark" aria-hidden="true">
+            <BookOpenCheck size={22} />
           </div>
+          <div>
+            <span className="eyebrow">VLEARN · AI STUDY SPACE</span>
+            <h1>Deep Dive Workspace</h1>
+          </div>
+        </div>
+
+        <div className="header-document-area">
           {documents.length > 0 && (
             <label className="document-picker">
-              <span>Tài liệu</span>
+              <FileText size={17} aria-hidden="true" />
+              <span className="sr-only">Tài liệu đang mở</span>
               <select
                 value={currentDocument?.document_id || ""}
                 onChange={(event) => {
@@ -232,14 +265,69 @@ export default function App() {
               </select>
             </label>
           )}
+          {statusMeta && (
+            <span className={`document-status-pill ${statusMeta.tone}`}>
+              {statusMeta.icon}
+              {statusMeta.label}
+            </span>
+          )}
+          <button
+            type="button"
+            className="header-upload-button"
+            onClick={() => uploadInputRef.current?.click()}
+            disabled={uploading}
+          >
+            <Upload size={16} />
+            <span>{uploading ? "Đang tải..." : "Thêm PDF"}</span>
+          </button>
         </div>
-        {status && <div className="status-banner">{status}</div>}
-        {error && <div className="error-banner">{error}</div>}
+
+        <nav className="mobile-view-switcher" aria-label="Chọn khu vực làm việc">
+          <button
+            type="button"
+            className={mobileView === "document" ? "active" : ""}
+            onClick={() => setMobileView("document")}
+            aria-pressed={mobileView === "document"}
+          >
+            <FileText size={16} />
+            Tài liệu
+          </button>
+          <button
+            type="button"
+            className={mobileView === "tutor" ? "active" : ""}
+            onClick={() => setMobileView("tutor")}
+            aria-pressed={mobileView === "tutor"}
+          >
+            <MessageSquareText size={16} />
+            AI Tutor
+          </button>
+        </nav>
+      </header>
+
+      <section className="main-area">
+        {(status || error) && (
+          <div
+            className={error ? "app-notice error" : "app-notice success"}
+            role={error ? "alert" : "status"}
+          >
+            {error ? <AlertCircle size={18} /> : <CheckCircle2 size={18} />}
+            <span>{error || status}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                setStatus("");
+              }}
+              aria-label="Đóng thông báo"
+            >
+              ×
+            </button>
+          </div>
+        )}
         <PdfWorkspace
           currentDocument={currentDocument}
           onSelectFile={handleSelectFile}
           uploading={uploading}
-          uploadInputRef={uploadInputRef}
           onActivePageChange={setActivePage}
           onAttachPage={setContextAttachment}
           contextAttachment={contextAttachment}
@@ -263,9 +351,10 @@ export default function App() {
         activePage={activePage}
         contextAttachment={contextAttachment}
         setContextAttachment={setContextAttachment}
-        onCitationClick={(pageNumber) =>
-          setJumpToPageRequest({ pageNumber, nonce: Date.now() })
-        }
+        onCitationClick={(pageNumber) => {
+          setMobileView("document");
+          setJumpToPageRequest({ pageNumber, nonce: Date.now() });
+        }}
       />
     </main>
   );

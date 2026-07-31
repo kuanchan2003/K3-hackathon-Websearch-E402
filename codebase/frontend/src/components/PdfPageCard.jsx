@@ -337,7 +337,7 @@ export default function PdfPageCard({
       data-page-number={pageNumber}
     >
       <div className="page-card-header">
-        <span>Trang {pageNumber}</span>
+        <span className="page-number">Trang {pageNumber}</span>
         <div className="page-card-actions">
           <button
             type="button"
@@ -347,7 +347,7 @@ export default function PdfPageCard({
             aria-label={`Gắn trang ${pageNumber} vào chat`}
           >
             <Link2 size={15} />
-            Gắn trang vào chat
+            <span>Gắn vào Tutor</span>
           </button>
           <button
             type="button"
@@ -359,7 +359,7 @@ export default function PdfPageCard({
             aria-label={`Kéo trang ${pageNumber} vào Tutor`}
           >
             <GripVertical size={16} />
-            Kéo trang này vào Tutor
+            <span>Kéo vào Tutor</span>
           </button>
         </div>
       </div>
@@ -437,6 +437,8 @@ export default function PdfPageCard({
         {selectionPopup && (
           <div
             className="context-popup"
+            role="dialog"
+            aria-label="Thao tác với đoạn văn bản đã chọn"
             style={{ left: selectionPopup.left, top: selectionPopup.top }}
             onMouseDown={(event) => event.preventDefault()}
           >
@@ -457,6 +459,8 @@ export default function PdfPageCard({
         {regionPopup && (
           <div
             className="context-popup region-popup"
+            role="dialog"
+            aria-label="Thao tác với vùng đã khoanh"
             style={{ left: regionPopup.left, top: regionPopup.top }}
           >
             <button type="button" onClick={attachRegion}>

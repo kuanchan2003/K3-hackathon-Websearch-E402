@@ -22,7 +22,7 @@ export default function PageAttachment({ attachment, onRemove }) {
 
   return (
     <div className="attachment-card">
-      {details.icon}
+      <div className="attachment-icon">{details.icon}</div>
       <div>
         <strong>{attachment.filename}</strong>
         <span>{details.label}</span>
@@ -33,7 +33,7 @@ export default function PageAttachment({ attachment, onRemove }) {
           </span>
         )}
       </div>
-      <button onClick={onRemove} title="Gỡ ngữ cảnh đã gắn" aria-label="Gỡ ngữ cảnh đã gắn">
+      <button type="button" onClick={onRemove} title="Gỡ ngữ cảnh đã gắn" aria-label="Gỡ ngữ cảnh đã gắn">
         <X size={16} />
       </button>
     </div>

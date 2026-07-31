@@ -109,6 +109,114 @@ def test_openrouter_generation_repairs_missing_local_citation(monkeypatch):
     assert "Valid IDs: E1" in captured[1]["messages"][-1]["content"]
 
 
+def test_grounded_prompt_and_contract_reject_layout_noise(monkeypatch):
+    captured = []
+    fused_text = (
+        "ĐâychínhlàchữTtrongGPT—vàlàlýdomodelhiểungữcảnhtốthơnhẳn"
+        "cácthếhệtrước ACTION IN Video minh họa: Attention in transformers, "
+        "step-by-step - 3Blue1Brown AI"
+    )
+
+    def fake_post(url, **kwargs):
+        captured.append(kwargs["json"])
+        request = httpx.Request("POST", url)
+        content = (
+            f"- {fused_text} [E1]"
+            if len(captured) == 1
+            else "- Attention giúp token tập trung vào phần ngữ cảnh liên quan. [E1]"
+        )
+        return httpx.Response(
+            200,
+            request=request,
+            json={"choices": [{"message": {"content": content}}]},
+        )
+
+    monkeypatch.setattr(ai_service, "settings", fake_settings())
+    monkeypatch.setattr(ai_service.httpx, "post", fake_post)
+    answer, mode = ai_service.generate_local_answer(
+        "Attention hoạt động như thế nào?",
+        [
+            {
+                "document_id": "doc_1",
+                "file_name": "attention.pdf",
+                "page_start": 15,
+                "page_end": 15,
+                "text": (
+                    "Attention giúp token tập trung vào phần ngữ cảnh liên quan.\n"
+                    f"{fused_text}"
+                ),
+            }
+        ],
+    )
+
+    assert len(captured) == 2
+    assert "Attention giúp token tập trung" in answer
+    assert "ĐâychínhlàchữT" not in answer
+    assert "ACTION IN" not in answer
+    assert mode == "openrouter:openai/gpt-4o-mini"
+    system_prompt = captured[0]["messages"][0]["content"]
+    output_contract = captured[0]["messages"][1]["content"]
+    repair_prompt = captured[1]["messages"][-1]["content"]
+    assert "dính/mất khoảng trắng" in system_prompt
+    assert "Không dump nguyên chunk" in system_prompt
+    assert "chính record được cite hỗ trợ trực tiếp" in system_prompt
+    assert "Viết tiếng Việt đúng khoảng trắng và dấu câu" in output_contract
+    assert fused_text not in output_contract
+    assert "không tái dùng wording lỗi" in repair_prompt
+
+
+def test_deterministic_answer_omits_legacy_fused_layout_noise(monkeypatch):
+    disabled_settings = fake_settings()
+    disabled_settings.ai_enabled = False
+    monkeypatch.setattr(ai_service, "settings", disabled_settings)
+    fused_text = (
+        "ĐâychínhlàchữTtrongGPT—vàlàlýdomodelhiểungữcảnhtốthơnhẳn"
+        "cácthếhệtrước ACTION IN Video minh họa: Attention in transformers, "
+        "step-by-step - 3Blue1Brown AI"
+    )
+
+    answer, used, mode = ai_service.generate_grounded_answer(
+        "Attention giúp ích gì?",
+        [
+            {
+                "document_id": "doc_1",
+                "file_name": "attention.pdf",
+                "page_start": 15,
+                "page_end": 15,
+                "text": (
+                    "Attention cho phép mỗi token nhìn lại các token liên quan.\n"
+                    f"{fused_text}"
+                ),
+            }
+        ],
+    )
+
+    assert "Attention cho phép mỗi token" in answer
+    assert "ĐâychínhlàchữT" not in answer
+    assert "ACTION IN" not in answer
+    assert "Video minh họa" not in answer
+    assert "lỗi khoảng trắng hoặc nhiễu bố cục" in answer
+    assert used[0]["evidence_id"] == "E1"
+    assert mode == "deterministic"
+
+
+def test_clean_vietnamese_sentence_is_not_misclassified_as_fused_text():
+    sentence = (
+        "Đây chính là chữ T trong GPT — và là lý do model hiểu ngữ cảnh "
+        "tốt hơn hẳn các thế hệ trước"
+    )
+
+    safe_text, removed_malformed_text = ai_service._answer_safe_evidence_text(
+        sentence
+    )
+
+    assert safe_text == sentence
+    assert removed_malformed_text is False
+    assert not ai_service._contains_malformed_answer_text(
+        "The action in a transformer workflow remains valid prose. [E1]"
+    )
+
+
 def test_local_citation_validator_rejects_uncited_claim_block():
     evidence = [{"evidence_id": "E1"}]
 
@@ -241,6 +349,11 @@ def test_openrouter_web_search_uses_server_tool_and_parses_citation(monkeypatch)
     assert tool["parameters"]["max_uses"] == 1
     assert tool["parameters"]["max_total_results"] == 5
     assert "tools" not in captured[1]["json"]
+    synthesis_system = captured[1]["json"]["messages"][0]["content"]
+    synthesis_user = captured[1]["json"]["messages"][1]["content"]
+    assert "Trả lời bằng tiếng Việt tự nhiên" in synthesis_system
+    assert "không phát minh ID khác" in synthesis_system
+    assert "VALID_WEB_EVIDENCE_IDS: W1" in synthesis_user
 
 
 def test_web_answer_fails_closed_without_citations(monkeypatch):
