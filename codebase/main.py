@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from router import Decision, Route, decide_route
-from search_service import web_answer
+from search_service import WEB_SEARCH_MODEL, web_answer
 
 
 APP_DIR = Path(__file__).resolve().parent
