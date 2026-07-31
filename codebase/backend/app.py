@@ -327,5 +327,11 @@ def audit_log(limit: int = 50) -> dict:
     return {"events": events}
 
 
-frontend_dir = BASE_DIR / "frontend"
+frontend_source_dir = BASE_DIR / "frontend"
+frontend_dist_dir = frontend_source_dir / "dist"
+frontend_dir = (
+    frontend_dist_dir
+    if (frontend_dist_dir / "index.html").exists()
+    else frontend_source_dir
+)
 app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")

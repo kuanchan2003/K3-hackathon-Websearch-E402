@@ -1,3 +1,11 @@
+FROM node:22-alpine AS frontend-build
+
+WORKDIR /frontend
+COPY codebase/frontend/package.json codebase/frontend/package-lock.json ./
+RUN npm ci
+COPY codebase/frontend ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -11,6 +19,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY codebase ./codebase
+COPY --from=frontend-build /frontend/dist ./codebase/frontend/dist
 COPY data/vlearn-pack/slides ./data/vlearn-pack/slides
 
 RUN addgroup --system vlearn && adduser --system --ingroup vlearn vlearn \

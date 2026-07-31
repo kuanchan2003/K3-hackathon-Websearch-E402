@@ -19,6 +19,10 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
+Push-Location codebase/frontend
+npm ci
+npm run build
+Pop-Location
 uvicorn codebase.backend.app:app --reload
 ```
 

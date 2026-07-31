@@ -11,4 +11,5 @@ codebase/storage/*
 !codebase/storage/.gitkeep
 
 node_modules/
+codebase/frontend/dist/
 *.env
