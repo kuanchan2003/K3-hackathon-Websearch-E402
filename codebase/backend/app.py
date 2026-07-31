@@ -67,6 +67,11 @@ def health() -> dict:
         "web_search_enabled": settings.web_search_enabled
         and not settings.web_search_kill_switch,
         "web_search_kill_switch": settings.web_search_kill_switch,
+        "web_search_engine": settings.web_search_engine,
+        "web_search_max_results": settings.web_search_max_results,
+        "openrouter_data_collection": settings.openrouter_data_collection,
+        "scrapingbee_enabled": settings.scrapingbee_enabled,
+        "scrapingbee_required": settings.scrapingbee_required,
     }
 
 
@@ -256,6 +261,33 @@ def web_consent(
     return handle_consent(payload, _user_id(x_user_id))
 
 
+@app.get("/api/v1/tutor/web-search/{request_id}")
+def web_search_status(
+    request_id: str,
+    x_user_id: Annotated[str | None, Header()] = None,
+) -> dict:
+    user_id = _user_id(x_user_id)
+    with db() as connection:
+        row = connection.execute(
+            """
+            SELECT r.run_id, r.request_id, r.status, r.provider, r.engine,
+                   r.model, r.tool_calls, r.result_count, r.citation_count,
+                   r.input_tokens, r.output_tokens, r.redaction_count,
+                   r.fetch_provider, r.fetch_count, r.fetch_success_count,
+                   r.fetch_credits, r.fetch_cost_unknown_count,
+                   r.latency_ms, r.error_code,
+                   r.started_at, r.completed_at
+            FROM web_search_runs r
+            JOIN tutor_requests t ON t.request_id = r.request_id
+            WHERE r.request_id = ? AND t.user_id = ?
+            """,
+            (request_id, user_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt Web Search.")
+    return dict(row)
+
+
 @app.get("/api/v1/metrics")
 def metrics() -> dict:
     with db() as connection:
@@ -296,6 +328,30 @@ def metrics() -> dict:
         consent_count = connection.execute(
             "SELECT COUNT(*) FROM web_consents WHERE status = 'granted'"
         ).fetchone()[0]
+        web_search_run_count = connection.execute(
+            "SELECT COUNT(*) FROM web_search_runs"
+        ).fetchone()[0]
+        web_search_statuses = {
+            row["status"]: row["count"]
+            for row in connection.execute(
+                """
+                SELECT status, COUNT(*) AS count FROM web_search_runs
+                GROUP BY status
+                """
+            ).fetchall()
+        }
+        web_search_tool_calls = connection.execute(
+            "SELECT COALESCE(SUM(tool_calls), 0) FROM web_search_runs"
+        ).fetchone()[0]
+        web_fetches = connection.execute(
+            """
+            SELECT COALESCE(SUM(fetch_count), 0),
+                   COALESCE(SUM(fetch_success_count), 0),
+                   COALESCE(SUM(fetch_credits), 0),
+                   COALESCE(SUM(fetch_cost_unknown_count), 0)
+            FROM web_search_runs
+            """
+        ).fetchone()
     return {
         "documents": document_count,
         "chunks": chunk_count,
@@ -305,6 +361,15 @@ def metrics() -> dict:
         "scope_statuses": statuses,
         "answer_modes": answer_modes,
         "consents_granted": consent_count,
+        "web_search_runs": {
+            "total": web_search_run_count,
+            "statuses": web_search_statuses,
+            "tool_calls": web_search_tool_calls,
+            "page_fetches": web_fetches[0],
+            "page_fetch_successes": web_fetches[1],
+            "scrapingbee_credits": web_fetches[2],
+            "scrapingbee_unknown_costs": web_fetches[3],
+        },
     }
 
 

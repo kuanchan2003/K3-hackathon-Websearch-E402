@@ -20,9 +20,21 @@ from .embedding_service import (
 from .text_utils import normalize_text, semantic_windows, stable_id, tokenize
 
 
-EXTRACTOR_PIPELINE_VERSION = "pdf-text-v2"
+EXTRACTOR_PIPELINE_VERSION = "pdf-layout-v3"
 CLEANER_VERSION = "clean-v2"
 CHUNKER_VERSION = "semantic-page-v2"
+
+_DIAGONAL_WATERMARK_TEXT = "AI IN ACTION - HACKATHON"
+_DASH_TRANSLATION = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+    }
+)
 
 
 class IngestionError(Exception):
@@ -38,6 +50,7 @@ class ExtractedPage:
     markdown: str
     confidence: float
     status: str
+    title_hint: str | None = None
 
 
 def _has_extractable_text(value: str) -> bool:
@@ -73,6 +86,7 @@ def _build_page(
     has_images: bool = False,
     extraction_error: bool = False,
     confidence_cap: float = 0.99,
+    title_hint: str | None = None,
 ) -> ExtractedPage:
     clean = normalize_text(raw)
     if extraction_error and not _has_extractable_text(clean):
@@ -96,6 +110,7 @@ def _build_page(
         markdown=clean,
         confidence=confidence,
         status=status,
+        title_hint=normalize_text(title_hint or "") or None,
     )
 
 
@@ -114,6 +129,216 @@ def _validate_pdf(data: bytes, file_name: str) -> None:
         raise IngestionError(
             f"PDF vượt quá giới hạn {settings.max_upload_mb} MB của hệ thống."
         )
+
+
+def _normalized_layout_line(value: str) -> str:
+    """Normalize a layout line only for exact decorative-text matching."""
+    normalized = normalize_text(value).translate(_DASH_TRANSLATION).upper()
+    normalized = re.sub(r"\s*-\s*", " - ", normalized)
+    return normalize_text(normalized)
+
+
+def _is_diagonal_watermark(text: str, direction: Any) -> bool:
+    """Remove the known diagonal watermark without touching other rotated labels."""
+    try:
+        direction_x, direction_y = (float(direction[0]), float(direction[1]))
+    except (IndexError, TypeError, ValueError):
+        return False
+    is_diagonal = abs(direction_x) > 0.1 and abs(direction_y) > 0.1
+    return (
+        is_diagonal
+        and _normalized_layout_line(text) == _DIAGONAL_WATERMARK_TEXT
+    )
+
+
+def _raw_span_text(span: dict[str, Any]) -> str:
+    text = span.get("text")
+    if isinstance(text, str):
+        return text
+    chars = span.get("chars")
+    if not isinstance(chars, list):
+        return ""
+
+    raw = "".join(
+        str(char.get("c", ""))
+        for char in chars
+        if isinstance(char, dict)
+    )
+    letters = [char for char in raw if char.isalpha()]
+    suspicious_tracking = (
+        len(letters) >= 6
+        and sum(char.isupper() for char in letters) / len(letters) >= 0.85
+        and len(re.findall(r"(?<!\S)[^\W\d_](?!\S)", raw, re.UNICODE)) >= 2
+    )
+    if not suspicious_tracking:
+        return raw
+
+    # Slides exported with CSS letter-spacing can encode narrow spaces inside a
+    # word as real glyphs. Remove only those narrow spaces in all-caps labels;
+    # normal word spaces remain intact.
+    font_size = max(float(span.get("size") or 0.0), 1.0)
+    rebuilt: list[str] = []
+    for char in chars:
+        if not isinstance(char, dict):
+            continue
+        value = str(char.get("c", ""))
+        bbox = char.get("bbox")
+        width = 0.0
+        if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+            try:
+                width = max(0.0, float(bbox[2]) - float(bbox[0]))
+            except (TypeError, ValueError):
+                width = 0.0
+        if value == " " and width and width <= font_size * 0.2:
+            continue
+        rebuilt.append(value)
+    return "".join(rebuilt)
+
+
+def _layout_line_text(line: dict[str, Any]) -> str:
+    spans = [
+        span
+        for span in line.get("spans", [])
+        if isinstance(span, dict)
+    ]
+    parts: list[str] = []
+    previous_span: dict[str, Any] | None = None
+    for span in spans:
+        value = _raw_span_text(span)
+        if not value:
+            continue
+        if parts and previous_span is not None:
+            previous = parts[-1]
+            previous_bbox = previous_span.get("bbox")
+            current_bbox = span.get("bbox")
+            try:
+                horizontal_gap = float(current_bbox[0]) - float(previous_bbox[2])
+                font_size = min(
+                    float(previous_span.get("size") or 0.0),
+                    float(span.get("size") or 0.0),
+                )
+            except (IndexError, TypeError, ValueError):
+                horizontal_gap = 0.0
+                font_size = 0.0
+            needs_geometric_space = (
+                horizontal_gap > max(0.8, font_size * 0.12)
+                and not previous[-1:].isspace()
+                and not value[:1].isspace()
+                and previous[-1:].isalnum()
+                and value[:1].isalnum()
+            )
+            if needs_geometric_space:
+                parts.append(" ")
+        parts.append(value)
+        previous_span = span
+    return normalize_text("".join(parts))
+
+
+def _native_blocks_with_header_first(
+    layout: dict[str, Any],
+    page_height: float,
+) -> list[dict[str, Any]]:
+    """Keep authored block groups intact while lifting the page header.
+
+    PyMuPDF's coordinate sort interleaves side diagrams with paragraph lines.
+    PDF drawing order keeps those groups together, but slide titles are often
+    authored after the body. Lift only the top title/subtitle band and preserve
+    native order for every other block.
+    """
+    indexed_blocks = [
+        (index, block)
+        for index, block in enumerate(layout.get("blocks", []))
+        if isinstance(block, dict) and block.get("type") == 0
+    ]
+    header: list[tuple[int, dict[str, Any]]] = []
+    body: list[tuple[int, dict[str, Any]]] = []
+    header_limit = page_height * 0.15 if page_height else 0.0
+    for item in indexed_blocks:
+        bbox = item[1].get("bbox") or (0.0, page_height, 0.0, page_height)
+        try:
+            y_position = float(bbox[1])
+        except (IndexError, TypeError, ValueError):
+            y_position = page_height
+        (header if page_height and y_position <= header_limit else body).append(
+            item
+        )
+
+    header.sort(
+        key=lambda item: (
+            float((item[1].get("bbox") or (0.0, 0.0))[1]),
+            float((item[1].get("bbox") or (0.0, 0.0))[0]),
+            item[0],
+        )
+    )
+    return [block for _, block in header + body]
+
+
+def _extract_layout_page(page: Any) -> tuple[str, str | None]:
+    # Native drawing order preserves semantic groups such as paragraphs and
+    # diagrams. Coordinate sorting is tempting for slides, but can insert a
+    # right-column label between two consecutive lines of a left paragraph.
+    layout = page.get_text("rawdict", sort=False) or {}
+    text_blocks: list[str] = []
+    title_candidates: list[tuple[float, float, int, str]] = []
+    page_height = float(getattr(page.rect, "height", 0.0) or 0.0)
+
+    for block in _native_blocks_with_header_first(layout, page_height):
+        block_lines: list[str] = []
+        for line in block.get("lines", []):
+            if not isinstance(line, dict):
+                continue
+            text = _layout_line_text(line)
+            if not text or _is_diagonal_watermark(text, line.get("dir")):
+                continue
+            block_lines.append(text)
+
+            direction = line.get("dir") or (1.0, 0.0)
+            try:
+                horizontal = (
+                    float(direction[0]) > 0.95
+                    and abs(float(direction[1])) < 0.05
+                )
+            except (IndexError, TypeError, ValueError):
+                horizontal = False
+            bbox = line.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+            try:
+                y_position = float(bbox[1])
+            except (IndexError, TypeError, ValueError):
+                y_position = page_height
+            spans = [
+                span
+                for span in line.get("spans", [])
+                if isinstance(span, dict)
+            ]
+            max_font_size = max(
+                (float(span.get("size") or 0.0) for span in spans),
+                default=0.0,
+            )
+            is_bold = any(
+                bool(int(span.get("flags") or 0) & 16)
+                or "bold" in str(span.get("font") or "").lower()
+                for span in spans
+            )
+            if (
+                horizontal
+                and 4 <= len(text) <= 160
+                and len(tokenize(text)) <= 20
+                and (not page_height or y_position <= page_height * 0.4)
+                and any(char.isalpha() for char in text)
+            ):
+                title_candidates.append(
+                    (max_font_size, -y_position, int(is_bold), text)
+                )
+        if block_lines:
+            text_blocks.append("\n".join(block_lines))
+
+    raw_text = normalize_text("\n\n".join(text_blocks))
+    title_hint = (
+        max(title_candidates, default=None, key=lambda item: item[:3])[3]
+        if title_candidates
+        else None
+    )
+    return raw_text, title_hint
 
 
 def _extract_with_pymupdf(pdf_path: Path) -> tuple[list[ExtractedPage], str] | None:
@@ -137,8 +362,9 @@ def _extract_with_pymupdf(pdf_path: Path) -> tuple[list[ExtractedPage], str] | N
             raise IngestionError("PDF được bảo vệ bằng mật khẩu.")
         for index, page in enumerate(document):
             extraction_error = False
+            title_hint: str | None = None
             try:
-                raw = page.get_text("text", sort=True) or ""
+                raw, title_hint = _extract_layout_page(page)
                 has_images = bool(page.get_images(full=True))
             except Exception:
                 extraction_error = True
@@ -158,6 +384,7 @@ def _extract_with_pymupdf(pdf_path: Path) -> tuple[list[ExtractedPage], str] | N
                     raw,
                     has_images=has_images,
                     extraction_error=extraction_error,
+                    title_hint=title_hint,
                 )
             )
     return pages, "pymupdf_text"
@@ -270,7 +497,19 @@ def _quality(pages: list[ExtractedPage]) -> tuple[float, list[int], str]:
     return quality_score, affected, status
 
 
-def _detect_section(text: str, default: str) -> str:
+def _detect_section(
+    text: str,
+    default: str,
+    *,
+    title_hint: str | None = None,
+) -> str:
+    clean_title = normalize_text(title_hint or "")
+    if (
+        4 <= len(clean_title) <= 160
+        and len(tokenize(clean_title)) <= 20
+        and any(char.isalpha() for char in clean_title)
+    ):
+        return clean_title
     for line in text.splitlines():
         line = line.strip(" #\t")
         if 4 <= len(line) <= 100 and len(tokenize(line)) <= 14:
@@ -288,7 +527,11 @@ def _chunk_page(
 ) -> list[dict[str, Any]]:
     if page.status != "EXTRACTED" or not page.clean_text:
         return []
-    section = _detect_section(page.clean_text, f"Trang {page.page_number}")
+    section = _detect_section(
+        page.clean_text,
+        f"Trang {page.page_number}",
+        title_hint=page.title_hint,
+    )
     chunks: list[dict[str, Any]] = []
     windows = semantic_windows(
         page.clean_text,

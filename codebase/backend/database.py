@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS tutor_requests (
     answer_mode TEXT,
     local_answer TEXT,
     missing_information TEXT NOT NULL DEFAULT '[]',
+    web_search_plan_hash TEXT,
+    web_search_plan_json TEXT,
     model_version TEXT,
     prompt_version TEXT,
     created_at TEXT NOT NULL
@@ -145,12 +147,87 @@ CREATE TABLE IF NOT EXISTS web_consents (
     status TEXT NOT NULL,
     scope TEXT NOT NULL,
     query_hash TEXT NOT NULL,
+    consumed_at TEXT,
+    search_run_id TEXT,
+    search_query_hash TEXT,
+    plan_version TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_consent_request_user
 ON web_consents(request_id, user_id);
+
+CREATE TABLE IF NOT EXISTS web_search_runs (
+    run_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE
+        REFERENCES tutor_requests(request_id) ON DELETE CASCADE,
+    consent_id TEXT NOT NULL
+        REFERENCES web_consents(consent_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    query_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    model TEXT NOT NULL,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    result_count INTEGER NOT NULL DEFAULT 0,
+    citation_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    redaction_count INTEGER NOT NULL DEFAULT 0,
+    fetch_provider TEXT,
+    fetch_count INTEGER NOT NULL DEFAULT 0,
+    fetch_success_count INTEGER NOT NULL DEFAULT 0,
+    fetch_credits INTEGER NOT NULL DEFAULT 0,
+    fetch_cost_unknown_count INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    result_json TEXT,
+    started_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_search_runs_status
+ON web_search_runs(status, started_at);
+
+CREATE INDEX IF NOT EXISTS idx_web_search_runs_user
+ON web_search_runs(user_id, started_at);
+
+CREATE TABLE IF NOT EXISTS web_fetch_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL
+        REFERENCES web_search_runs(run_id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL
+        REFERENCES tutor_requests(request_id) ON DELETE CASCADE,
+    candidate_rank INTEGER NOT NULL,
+    requested_url TEXT NOT NULL,
+    requested_domain TEXT,
+    final_url TEXT,
+    final_domain TEXT,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    provider_called INTEGER NOT NULL DEFAULT 0,
+    provider_status_code INTEGER,
+    initial_status_code INTEGER,
+    content_type TEXT,
+    response_bytes INTEGER,
+    content_chars INTEGER NOT NULL DEFAULT 0,
+    selected_chars INTEGER NOT NULL DEFAULT 0,
+    full_content_hash TEXT,
+    selected_content_hash TEXT,
+    credits INTEGER,
+    render_js INTEGER NOT NULL DEFAULT 0,
+    policy_version TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    UNIQUE(run_id, candidate_rank)
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_fetch_attempts_run
+ON web_fetch_attempts(run_id, candidate_rank);
 
 CREATE TABLE IF NOT EXISTS retrieved_evidence (
     evidence_id TEXT PRIMARY KEY,
@@ -162,11 +239,18 @@ CREATE TABLE IF NOT EXISTS retrieved_evidence (
     page_start INTEGER,
     page_end INTEGER,
     url TEXT,
+    canonical_url TEXT,
+    domain TEXT,
     title TEXT,
+    content_hash TEXT,
     published_at TEXT,
     crawled_at TEXT,
+    accessed_at TEXT,
+    content_provider TEXT,
+    fetch_status TEXT,
     relevance_score REAL,
     authority_score REAL,
+    relationship TEXT NOT NULL DEFAULT 'supports',
     answer_evidence_id TEXT,
     selected_for_answer INTEGER NOT NULL DEFAULT 1
 );
@@ -193,12 +277,64 @@ DOCUMENT_CHUNK_MIGRATIONS = {
     "embedding_json": "ALTER TABLE document_chunks ADD COLUMN embedding_json TEXT",
 }
 
+TUTOR_REQUEST_MIGRATIONS = {
+    "web_search_plan_hash": (
+        "ALTER TABLE tutor_requests ADD COLUMN web_search_plan_hash TEXT"
+    ),
+    "web_search_plan_json": (
+        "ALTER TABLE tutor_requests ADD COLUMN web_search_plan_json TEXT"
+    ),
+}
+
 EVIDENCE_MIGRATIONS = {
     "source_id": "ALTER TABLE retrieved_evidence ADD COLUMN source_id TEXT",
     "published_at": "ALTER TABLE retrieved_evidence ADD COLUMN published_at TEXT",
     "crawled_at": "ALTER TABLE retrieved_evidence ADD COLUMN crawled_at TEXT",
+    "canonical_url": (
+        "ALTER TABLE retrieved_evidence ADD COLUMN canonical_url TEXT"
+    ),
+    "domain": "ALTER TABLE retrieved_evidence ADD COLUMN domain TEXT",
+    "content_hash": "ALTER TABLE retrieved_evidence ADD COLUMN content_hash TEXT",
+    "relationship": (
+        "ALTER TABLE retrieved_evidence "
+        "ADD COLUMN relationship TEXT NOT NULL DEFAULT 'supports'"
+    ),
+    "accessed_at": "ALTER TABLE retrieved_evidence ADD COLUMN accessed_at TEXT",
+    "content_provider": (
+        "ALTER TABLE retrieved_evidence ADD COLUMN content_provider TEXT"
+    ),
+    "fetch_status": "ALTER TABLE retrieved_evidence ADD COLUMN fetch_status TEXT",
     "answer_evidence_id": (
         "ALTER TABLE retrieved_evidence ADD COLUMN answer_evidence_id TEXT"
+    ),
+}
+
+WEB_CONSENT_MIGRATIONS = {
+    "consumed_at": "ALTER TABLE web_consents ADD COLUMN consumed_at TEXT",
+    "search_run_id": "ALTER TABLE web_consents ADD COLUMN search_run_id TEXT",
+    "search_query_hash": (
+        "ALTER TABLE web_consents ADD COLUMN search_query_hash TEXT"
+    ),
+    "plan_version": "ALTER TABLE web_consents ADD COLUMN plan_version TEXT",
+}
+
+WEB_SEARCH_RUN_MIGRATIONS = {
+    "fetch_provider": "ALTER TABLE web_search_runs ADD COLUMN fetch_provider TEXT",
+    "fetch_count": (
+        "ALTER TABLE web_search_runs "
+        "ADD COLUMN fetch_count INTEGER NOT NULL DEFAULT 0"
+    ),
+    "fetch_success_count": (
+        "ALTER TABLE web_search_runs "
+        "ADD COLUMN fetch_success_count INTEGER NOT NULL DEFAULT 0"
+    ),
+    "fetch_credits": (
+        "ALTER TABLE web_search_runs "
+        "ADD COLUMN fetch_credits INTEGER NOT NULL DEFAULT 0"
+    ),
+    "fetch_cost_unknown_count": (
+        "ALTER TABLE web_search_runs "
+        "ADD COLUMN fetch_cost_unknown_count INTEGER NOT NULL DEFAULT 0"
     ),
 }
 
@@ -226,6 +362,15 @@ def init_db(path: Path | None = None) -> None:
         for column, statement in DOCUMENT_CHUNK_MIGRATIONS.items():
             if column not in existing_columns:
                 connection.execute(statement)
+        request_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(tutor_requests)"
+            ).fetchall()
+        }
+        for column, statement in TUTOR_REQUEST_MIGRATIONS.items():
+            if column not in request_columns:
+                connection.execute(statement)
         evidence_columns = {
             row[1]
             for row in connection.execute(
@@ -234,6 +379,24 @@ def init_db(path: Path | None = None) -> None:
         }
         for column, statement in EVIDENCE_MIGRATIONS.items():
             if column not in evidence_columns:
+                connection.execute(statement)
+        consent_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(web_consents)"
+            ).fetchall()
+        }
+        for column, statement in WEB_CONSENT_MIGRATIONS.items():
+            if column not in consent_columns:
+                connection.execute(statement)
+        run_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(web_search_runs)"
+            ).fetchall()
+        }
+        for column, statement in WEB_SEARCH_RUN_MIGRATIONS.items():
+            if column not in run_columns:
                 connection.execute(statement)
         crawled_source_columns = {
             row[1]

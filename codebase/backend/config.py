@@ -35,10 +35,20 @@ def _csv_env(name: str, default: str = "") -> tuple[str, ...]:
     )
 
 
+def _bounded_float_env(
+    name: str, default: float, minimum: float, maximum: float
+) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return min(max(value, minimum), maximum)
+
+
 @dataclass(frozen=True)
 class Settings:
     app_name: str = "VLearn Deep Dive"
-    app_version: str = "1.1.0"
+    app_version: str = "1.3.0"
     database_path: Path = Path(
         os.getenv("VLEARN_DATABASE_PATH", str(BASE_DIR / "storage" / "vlearn.db"))
     )
@@ -93,8 +103,32 @@ class Settings:
         "WEB_SEARCH_EXCLUDED_DOMAINS"
     )
     web_search_require_https: bool = _bool_env("WEB_SEARCH_REQUIRE_HTTPS", True)
-    web_search_min_authority: float = float(
-        os.getenv("WEB_SEARCH_MIN_AUTHORITY", "0.45")
+    web_search_min_authority: float = _bounded_float_env(
+        "WEB_SEARCH_MIN_AUTHORITY", 0.45, 0.0, 1.0
+    )
+    web_search_max_runs_per_hour: int = _bounded_int_env(
+        "WEB_SEARCH_MAX_RUNS_PER_HOUR", 10, 1, 100
+    )
+    scrapingbee_api_key: str | None = os.getenv("SCRAPINGBEE_API_KEY")
+    scrapingbee_base_url: str = os.getenv(
+        "SCRAPINGBEE_BASE_URL", "https://app.scrapingbee.com/api/v1"
+    ).rstrip("/")
+    scrapingbee_required: bool = _bool_env("SCRAPINGBEE_REQUIRED", False)
+    scrapingbee_render_js: bool = _bool_env("SCRAPINGBEE_RENDER_JS", False)
+    scrapingbee_dns_validation: bool = _bool_env(
+        "SCRAPINGBEE_DNS_VALIDATION", True
+    )
+    scrapingbee_timeout_ms: int = _bounded_int_env(
+        "SCRAPINGBEE_TIMEOUT_MS", 15_000, 1_000, 30_000
+    )
+    scrapingbee_max_pages: int = _bounded_int_env(
+        "SCRAPINGBEE_MAX_PAGES", 3, 1, 5
+    )
+    scrapingbee_max_content_chars: int = _bounded_int_env(
+        "SCRAPINGBEE_MAX_CONTENT_CHARS", 20_000, 2_000, 100_000
+    )
+    web_evidence_max_chars: int = _bounded_int_env(
+        "WEB_EVIDENCE_MAX_CHARS", 4_000, 1_000, 10_000
     )
     allowed_courses: tuple[str, ...] = tuple(
         item.strip()
@@ -120,6 +154,10 @@ class Settings:
     @property
     def dense_retrieval_enabled(self) -> bool:
         return self.embeddings_enabled and bool(self.openrouter_api_key)
+
+    @property
+    def scrapingbee_enabled(self) -> bool:
+        return bool(self.scrapingbee_api_key)
 
     def ensure_directories(self) -> None:
         self.storage_dir.mkdir(parents=True, exist_ok=True)

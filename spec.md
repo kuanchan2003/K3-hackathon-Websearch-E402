@@ -95,10 +95,12 @@ Chạy `pytest -q` cho invariant và `python -m scripts.run_eval` cho golden set
 | Crawled web RAG | kho source/chunk riêng; URL/content/version/date/authority; không fetch mạng |
 | Grounded prompt | evidence ID bất biến, tách PDF/web crawl, chống instruction trong evidence |
 | Confidence formula | đủ 7 thành phần theo §16 |
-| Consent state machine | request/user/query hash/TTL/single-query backend record |
-| Controlled Web Search | OpenRouter `openrouter:web_search`, feature flag, kill switch |
-| Citation validation | page tồn tại + URL scheme allowlist |
-| Observability | audit table + `/metrics` + UI modal |
+| Consent state machine | request/user/query + search-plan hash/TTL; atomic run state và cached terminal response |
+| Controlled Web Search | query redaction; OpenRouter `openrouter:web_search`/Exa đúng 1 lượt; kill switch/quota |
+| Optional page fetch | ScrapingBee chỉ nhận candidate URL đã qua policy; kiểm DNS/final URL/content, cost và fallback |
+| Web evidence synthesis | hai pass: server-tool retrieval → validated `Wn` evidence → GPT-4o mini no-tool synthesis |
+| Citation validation | page tồn tại; HTTPS/public-host/domain policy; excerpt/evidence-ID claim binding |
+| Observability | audit + `web_search_runs` + metrics + status endpoint |
 
 ## 9. Giới hạn và nâng cấp
 
@@ -108,5 +110,9 @@ Chạy `pytest -q` cho invariant và `python -m scripts.run_eval` cho golden set
   hoặc provider lỗi, hệ thống dùng sparse fallback. Production vẫn nên thay SQLite
   scan bằng PostgreSQL/Qdrant/pgvector và reranker chuyên dụng.
 - Auth demo dùng `X-User-Id`; production phải nối SSO + enrollment service.
-- Live Web Search/crawler orchestration và frontend VLearn sẽ được hoàn thiện ở pha
-  sau; build hiện chỉ index nội dung crawler đã đưa về.
+- Backend Live Web Search đã triển khai theo
+  [`docs/web-search-flow.md`](docs/web-search-flow.md), gồm optional ScrapingBee
+  fetch cho từng live request sau consent. Crawler định kỳ để đưa nội dung vào shared
+  RAG và frontend VLearn vẫn ở pha sau.
+- Claim/evidence hiện được kiểm tra bằng ID và cấu trúc đoạn; production cần semantic
+  verifier độc lập, SSO/enrollment, admin RBAC và retention policy.

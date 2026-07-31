@@ -68,8 +68,11 @@ def test_out_of_scope_does_not_cite_irrelevant_local_chunks(seeded_db):
 def test_granted_consent_runs_web_once_and_separates_sources(
     seeded_db, monkeypatch
 ):
-    def fake_web_answer(question, local_context, local_evidence):
+    def fake_web_answer(
+        question, local_context, local_evidence, *, search_plan=None
+    ):
         assert "khía cạnh còn thiếu" in local_context
+        assert search_plan and search_plan["query_hash"]
         return (
             "### Điểm mới\nNguồn ngoài có cập nhật.",
             [
@@ -100,7 +103,8 @@ def test_granted_consent_runs_web_once_and_separates_sources(
         "student_1",
         database_path=seeded_db,
     )
-    assert replay["scope_status"] == "CONSENT_ALREADY_RECORDED"
+    assert replay["status"] == "answered"
+    assert replay["answer"] == granted["answer"]
 
 
 def test_expired_request_cannot_receive_new_consent(seeded_db):

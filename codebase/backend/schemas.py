@@ -38,6 +38,17 @@ class Citation(BaseModel):
     title: str | None = None
     published_at: str | None = None
     crawled_at: str | None = None
+    authority_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    relationship: Literal[
+        "supports",
+        "extends",
+        "updates",
+        "contradicts",
+        "unrelated",
+    ] | None = None
+    accessed_at: str | None = None
+    content_provider: str | None = None
+    fetch_status: str | None = None
 
     @model_validator(mode="after")
     def validate_source_fields(self) -> "Citation":
@@ -93,6 +104,7 @@ class QueryResponse(BaseModel):
     local_confidence: float | None = None
     retrieval: dict[str, Any] | None = None
     crawled_retrieval: dict[str, Any] | None = None
+    web_search_plan: dict[str, Any] | None = None
     trace: list[dict[str, Any]] = Field(default_factory=list)
     message: str | None = None
     affected_pages: list[int] = Field(default_factory=list)
