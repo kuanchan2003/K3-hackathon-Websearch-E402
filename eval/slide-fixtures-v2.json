@@ -1,0 +1,16 @@
+{
+  "E001": "Hàm kích hoạt biến đổi tổng có trọng số của neuron và giúp mạng neural biểu diễn quan hệ phi tuyến. Nếu không có hàm kích hoạt phi tuyến, nhiều lớp tuyến tính liên tiếp vẫn tương đương một phép biến đổi tuyến tính.",
+  "E002": "Attention cho phép mỗi token xác định mức liên quan của các token khác trong cùng ngữ cảnh, rồi tổng hợp thông tin theo các trọng số đó.",
+  "E003": "Query biểu diễn điều token hiện tại đang tìm kiếm. Key biểu diễn tín hiệu dùng để so khớp với Query. Value chứa thông tin được tổng hợp theo trọng số attention.",
+  "E004": "Multi-head attention chạy nhiều phép attention song song với các phép chiếu Query, Key và Value riêng. Kết quả các head được nối lại và chiếu về kích thước biểu diễn của model.",
+  "E005": "Zero-shot không cung cấp ví dụ; one-shot cung cấp một ví dụ; few-shot cung cấp một số ít ví dụ. Chain-of-Thought dùng các bước suy luận trung gian để hỗ trợ bài toán cần lập luận.",
+  "E006": "System prompt là chỉ dẫn cấp hệ thống định hình vai trò, quy tắc và giới hạn hành vi của AI agent. Cụm phát âm gần đúng 'síp từm pờ rom' có thể đang chỉ system prompt.",
+  "E007": "Agent có vòng lặp quan sát, suy luận và gọi công cụ để hoàn thành mục tiêu. Chatbot thông thường chủ yếu tạo phản hồi hội thoại và không nhất thiết có vòng lặp hành động hay quyền gọi công cụ.",
+  "E008": "Tool call dùng dữ liệu có cấu trúc để hệ thống kiểm tra tên công cụ và tham số, giảm lỗi phân tích chuỗi tự do và giúp thực thi nhất quán.",
+  "E015": "Self-attention cho phép token tính mức liên quan với các token khác trong chuỗi. Slide chưa trình bày masked hoặc causal attention.",
+  "E016": "d_in ký hiệu kích thước vector đầu vào của một lớp. Slide không công bố kích thước kiến trúc nội bộ của ChatGPT.",
+  "E017": "Trong ReAct sơ khai, Action được biểu diễn bằng chuỗi text theo định dạng cố định. Slide không trình bày đầy đủ thiết kế thí nghiệm của paper gốc.",
+  "E018": "Slide giới thiệu một số cách tiếp cận nghiên cứu AI tại thời điểm biên soạn nhưng không phải danh sách cập nhật theo thời gian thực.",
+  "E019": "Transformer tạo biểu diễn token phụ thuộc ngữ cảnh bằng attention; slide chưa mô tả đầy đủ contextual embedding qua nhiều layer.",
+  "E020": "Mỗi attention head có các phép chiếu Query, Key và Value riêng, vì vậy các head có thể học những không gian biểu diễn khác nhau. Không đảm bảo mọi head đều có một vai trò diễn giải rõ ràng."
+}
