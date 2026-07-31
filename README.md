@@ -1,96 +1,187 @@
-# Mini Hackathon AI — Batch 03
+# VLearn Deep Dive
 
-**SPEC → Prototype → Demo.** Đây không phải cuộc thi code — đây là cuộc thi **tư duy sản phẩm AI**.
+AI Tutor **local-first** cho học viên VLearn: trích xuất và lập chỉ mục PDF, tiếp nhận
+nội dung do crawler đưa về, truy xuất hybrid, rồi trả lời bằng GPT-4o mini qua
+OpenRouter với citation theo đúng chunk/file/trang/URL.
 
-- Thời lượng: **1,5 ngày** (một ngày build + một buổi demo)
-- Nhóm: **4-5 người** · zone tối đa 5 nhóm · thi theo lớp
+Trạng thái kiểm tra chi tiết: [`docs/completeness-report.md`](docs/completeness-report.md).
 
-## Bắt đầu từ đâu?
+![Python](https://img.shields.io/badge/Python-3.12-173f3f)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.116-2d826c)
+![Storage](https://img.shields.io/badge/Storage-SQLite-ef6a3a)
 
-1. Đọc **`01-de-bai.md`** để chọn hướng và hiểu tiêu chí.
-2. Mở **`02-guide.md`** — hướng dẫn từng giai đoạn, đứng ở đâu đọc mục đó.
-3. Viết spec theo **`03-template-ai-spec.md`** — deliverable trung tâm của cả sự kiện.
-4. Đọc **`04-rubric.md`** ngay từ đầu — biết trước bài được chấm theo tiêu chí nào.
+## Chạy nhanh
 
-| File / thư mục | Nội dung |
+Yêu cầu: Python 3.12+.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn codebase.backend.app:app --reload
+```
+
+Mở <http://localhost:8000>, sau đó chọn **Nạp slide mẫu** hoặc tải một PDF lên.
+
+Không có `OPENROUTER_API_KEY`, toàn bộ ingestion, retrieval, quality gate, citation,
+consent và UI vẫn chạy; câu trả lời local dùng bộ tổng hợp trích xuất có kiểm soát.
+Để bật lời gọi AI và dense embedding thật:
+
+```powershell
+$env:OPENROUTER_API_KEY="..."
+$env:OPENROUTER_MODEL="openai/gpt-4o-mini"
+$env:OPENROUTER_EMBEDDING_MODEL="openai/text-embedding-3-small"
+$env:RAG_EMBEDDINGS_ENABLED="true"
+uvicorn codebase.backend.app:app --reload
+```
+
+`openai/gpt-4o-mini` là model sinh câu trả lời. Embedding là model chuyên dụng, gọi
+qua cùng OpenRouter API; nếu không có key/provider, retrieval tự hạ xuống
+BM25 + lexical n-gram. Web Search live vẫn có hai lớp chặn độc lập:
+
+```dotenv
+WEB_SEARCH_ENABLED=true
+WEB_SEARCH_KILL_SWITCH=false
+```
+
+### Docker
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build
+```
+
+## Luồng đã triển khai
+
+```text
+Upload PDF
+  → validation + text-layer extraction
+  → PyMuPDF / PyPDF fallback (không dùng OCR model)
+  → quality gate + sentence-aware page chunks
+  → dense embedding qua OpenRouter (nếu bật) / sparse fallback
+  → SQLite document/page/chunk index
+
+Crawled content (đã fetch ở quy trình khác)
+  → POST URL + title + content + crawl metadata
+  → sanitize + version + semantic chunks
+  → kho web_crawl riêng, không tự gọi Internet
+
+Tutor query
+  → permission + page/selection/recent-session context builder
+  → query router
+  → hybrid dense + BM25 + lexical retrieval
+  → page/document/selected-text boosting + diversity
+  → retrieval quality gate
+  ├─ LOCAL_ANSWERABLE → local answer + PDF citation
+  ├─ local thiếu → truy xuất kho web_crawl đã index, không gọi mạng
+  │    → PDF-only / crawl-only / PDF + crawl, nguồn luôn tách riêng
+  ├─ kho local + crawl vẫn thiếu
+  │    → local limited answer → consent required cho live search
+  │    → granted → OpenRouter openrouter:web_search → separated citations
+  └─ extraction/index/retrieval failure → explicit error, không tự tìm web
+```
+
+Các quyết định bắt buộc trong `req/imple.md` đã được ánh xạ chi tiết tại
+[`spec.md`](spec.md).
+
+## API chính
+
+| Method | Endpoint | Chức năng |
+|---|---|---|
+| `POST` | `/api/v1/courses/{course_id}/documents` | Upload, extract và index PDF |
+| `GET` | `/api/v1/documents` | Danh sách tài liệu đã index |
+| `GET` | `/api/v1/documents/{id}/status` | Trạng thái ingestion |
+| `GET` | `/api/v1/documents/{id}/file` | PDF viewer source có scope khóa học |
+| `POST` | `/api/v1/courses/{course_id}/crawled-sources` | Index nội dung đã được crawler fetch |
+| `GET` | `/api/v1/courses/{course_id}/crawled-sources` | Liệt kê kho web crawl của khóa học |
+| `POST` | `/api/v1/tutor/query` | Local retrieval luôn chạy trước |
+| `POST` | `/api/v1/tutor/web-consent` | Consent một lần, kiểm soát ở backend |
+| `GET` | `/api/v1/metrics` | Metrics MVP |
+| `GET` | `/api/v1/audit` | Audit ingestion/retrieval/consent/web |
+| `GET` | `/docs` | OpenAPI UI của FastAPI |
+
+Endpoint `crawled-sources` **không fetch URL**. Crawler bên ngoài phải gửi nội dung:
+
+```json
+{
+  "url": "https://example.edu/article",
+  "title": "Tên bài viết",
+  "content": "Nội dung text hoặc markdown đã crawl...",
+  "crawled_at": "2026-07-31T00:00:00+07:00",
+  "published_at": "2026-07-30T00:00:00+07:00",
+  "language": "vi",
+  "authority_score": 0.8
+}
+```
+
+`POST /api/v1/tutor/query` mặc định dùng `use_crawled_content: true`. Đặt `false` khi
+muốn ép chế độ PDF-only; cờ này không cấp quyền live Web Search.
+
+## Kiểm thử
+
+```powershell
+pytest -q
+python -m scripts.seed_demo
+python -m scripts.run_eval
+```
+
+30 test tự động bao phủ page/session-aware retrieval, freshness/ambiguity/OOS,
+cross-course leakage, PDF không có text layer, real-PDF ingestion, crawl-only và
+PDF+crawl RAG, prompt injection, hallucinated evidence ID, retrieval failure,
+consent và OpenRouter chat/embedding contract.
+`eval/golden_set.json` chứa 20 case có status/flow/trang citation kỳ vọng duy nhất;
+kết quả có metadata được lưu tại `eval/latest_results.json`.
+
+## Cấu trúc
+
+```text
+codebase/
+├── backend/
+│   ├── app.py            # FastAPI + endpoints
+│   ├── ingestion.py      # PDF extraction, quality, chunking, versioning
+│   ├── web_ingestion.py  # index nội dung đã crawl, không fetch URL
+│   ├── embedding_service.py # OpenRouter dense embeddings + fallback
+│   ├── retrieval.py      # dense/BM25/lexical hybrid, quality gate
+│   ├── orchestrator.py   # workflow, consent state, audit, citation validation
+│   ├── ai_service.py     # OpenRouter GPT-4o mini + controlled web search
+│   └── database.py       # SQLite schema
+├── frontend/             # PDF reader + Tutor UI
+└── storage/              # runtime only, không commit
+eval/                     # golden set + runner output
+tests/                    # automated tests
+req/imple.md              # tài liệu thiết kế kỹ thuật gốc
+```
+
+## Phạm vi MVP và phần optional
+
+- Working: PDF text extraction, versioned PDF/web-crawl chunks, hybrid retrieval,
+  session/page context, evidence-ID prompt, citation fail-closed, OpenRouter
+  generation/embedding contract và deterministic fallback.
+- Theo phạm vi đã chốt, hệ thống **không OCR ảnh**. PDF ảnh/rỗng trả
+  `NO_TEXT_LAYER`; PDF có text ngắn vẫn được index.
+- Quy trình crawler/live Web Search và frontend VLearn inspect-shell sẽ hoàn thiện ở
+  giai đoạn sau; endpoint hiện tại chỉ nhận nội dung đã crawl từ bên ngoài.
+- Production extension: PostgreSQL/Qdrant, queue worker, malware scanner, SSO/enrollment
+  service, reranker/cross-encoder và OpenTelemetry exporter.
+
+## Bảo mật
+
+- Không commit `.env`, API key hay runtime PDF trong `codebase/storage/`.
+- SQL luôn lọc `course_id`, version active và trạng thái index.
+- Payload `web_search: true` không thể tự bật web; chỉ endpoint consent mới cấp quyền.
+- Consent gắn với `request_id`, `user_id`, hash câu hỏi, TTL và scope `single_query`.
+- PDF/selected text dài không được gửi sang web search; chỉ câu hỏi đã làm sạch và tóm
+  tắt local giới hạn độ dài.
+- Nội dung web được prompt coi là untrusted và citation URL được validate trước khi trả.
+
+## Nhóm
+
+Điền mã học viên, tên và phân công thật trước khi nộp:
+
+| Thành viên | Phân công |
 |---|---|
-| `01-de-bai.md` | Đề bài 3 hướng · 5 tiêu chí nghiệm thu · ràng buộc chung |
-| `02-guide.md` | Hướng dẫn 5 giai đoạn: khám phá → spec → build → đo & validate → demo |
-| `03-template-ai-spec.md` | Template AI Spec (nộp 23:59 ngày 1) |
-| `04-rubric.md` | Rubric 100 điểm (25 nộp checkpoint + 75 chấm bài) + checklist xác minh 6 mốc |
-| `data/` | Dữ liệu thật đã ẩn danh: chatlog VLearn tutor + 6 transcript bài giảng bản sạch — dùng để tìm bằng chứng và xây golden set |
-| `tham-khao/` | JTBD Playbook (PDF) + worksheet JTBD đầy đủ — đọc khi muốn đào sâu |
-
-## Lịch — 6 mốc
-
-| Mốc | Khoá 3 | Khoá 4 |
-|---|---|---|
-| Khai mạc + phát đề | 09:00 ngày 1 | 14:00 ngày 1 |
-| CP1 · Chốt Canvas | 10:00 ngày 1 | 15:00 ngày 1 |
-| CP2 · Show được thứ bấm được | 12:00 ngày 1 | 17:00 ngày 1 |
-| CP3 · AI chạy thật + đo lượt đầu | 16:00 ngày 1 | 10:30 ngày 2 |
-| CP4 · Chốt tiến độ — spec nộp hạn cứng **23:59 ngày 1** | 17:30 ngày 1 | 12:00 ngày 2 |
-| CP5 · Xác minh + validation + dry run | 09:00 ngày 2 | 14:00 ngày 2 |
-| CP6 · Demo | 10:00 ngày 2 | 15:00 ngày 2 |
-
-Mỗi mốc cần show gì và được xác minh thế nào: xem bảng trong `04-rubric.md`.
-
-## Nộp bài
-
-Một repo nhóm, cấu trúc như sau. Spec chốt lúc 23:59 ngày 1; bản hoàn chỉnh trước CP6.
-
-```
-repo/
-├── README.md          ← thành viên (mã HV + tên) + phân công có tên từng phần
-├── spec.md            ← AI Spec theo 03-template-ai-spec.md
-├── demo-slides.pdf    ← slide 6 trang theo 02-guide.md §5.1
-├── codebase/          ← prototype (ghi rõ phần nào mock)
-├── eval/              ← golden set + bảng kết quả các lượt chạy
-├── validation/        ← feedback log từ vòng user test
-└── reflection/        ← mỗi người 1 file
-```
-
-## Chấm điểm
-
-Tổng **100 điểm = 25 điểm nộp checkpoint + 75 điểm chấm bài nộp**. Chi tiết từng ý điểm: `04-rubric.md`.
-
-**25 điểm nộp — mỗi checkpoint 5 điểm (CP1-CP5):** nộp đúng hạn → 5 điểm · nộp muộn → 0 điểm cho mốc đó. Mỗi thành viên nộp riêng, cả nhóm dùng chung một link repo.
-
-**75 điểm chấm — trên artifact trong repo, mỗi con điểm trỏ về một file:**
-
-| Khối | Điểm | Chấm trên file nào |
-|---|---|---|
-| R1 · Bằng chứng & impact | 15 | `spec.md` §1-§2 + log khảo sát/mining |
-| R2 · Lát cắt & thiết kế | 15 | `spec.md` §4 |
-| R3 · Chỗ khó & kịch bản rủi ro | 11 | `spec.md` §5-§6 |
-| R4 · Kiểm thử | 15 | `spec.md` §7 + `eval/` |
-| R5 · Prototype chạy được | 8 | `codebase/` + demo |
-| R6 · Validation với user | 8 | `validation/` |
-| R7 · Quy trình & repo | 3 | cấu trúc repo |
-
-Ba điều nên biết trước khi làm:
-
-- Điểm dựa trên **chuỗi quyết định và bằng chứng**, không dựa trên mức độ hoành tráng của sản phẩm.
-- Kết quả đo **ghi nhận trung thực** — kể cả khi không đạt mục tiêu nhóm tự đặt — vẫn được tính đủ điểm. Số liệu bị chỉnh sửa hoặc che giấu sẽ không được tính.
-- Reflection cá nhân chấm riêng theo rubric của khoá. Điểm vòng demo, chấm chéo trong zone và thưởng thêm (nếu có) theo thể lệ công bố lúc khai mạc.
-
-## Luật chung
-
-1. Prototype có 3 mức **Sketch / Mock / Working** — mức nào cũng bắt buộc **≥1 lời gọi AI chạy thật**.
-2. **Vibe-coding rule:** dùng AI để build thoải mái, nhưng không giải thích được phần có tên mình thì phần đó 0 điểm (kiểm tra tại CP5).
-3. **Quality bar** chốt tại spec.md 23:59 ngày 1 và giữ nguyên sau đó.
-4. Chỉ dùng dữ liệu trong `data/` hoặc dữ liệu giả tự sinh — không dùng dữ liệu thật của người thật. Không commit API key.
-5. Tuân thủ **quy định bảo mật dữ liệu** bên dưới — đây là điều kiện để được cấp data.
-
-## Bảo mật dữ liệu được cung cấp
-
-Dữ liệu trong `data/` là dữ liệu thật của khoá học (đã ẩn danh), cấp riêng cho hackathon này. Khi nhận data, nhóm cam kết:
-
-1. **Chỉ dùng trong phạm vi hackathon** — cho việc tìm bằng chứng, xây golden set và build prototype. Không dùng cho mục đích khác.
-2. **Không chia sẻ ra ngoài khoá học** — không đăng lên mạng xã hội, không gửi cho người ngoài, không đưa vào bất kỳ dataset hay repo công khai nào.
-3. **Không commit data pack vào repo nộp bài** — repo nhóm chỉ chứa trích dẫn ngắn để minh hoạ (vài dòng); golden set trích từ data ghi rõ mã đoạn/mã hội thoại thay vì dán nguyên văn dài.
-4. **Cẩn trọng khi đưa data vào công cụ ngoài** — chỉ đưa phần tối thiểu cần cho việc đang làm; lưu ý API/công cụ free tier có thể dùng dữ liệu để huấn luyện (xem `02-guide.md` §3.4).
-5. **Không cố suy ngược danh tính** từ dữ liệu đã ẩn danh ([học viên], mã U/C/T/M).
-6. Sau sự kiện, **xoá các bản sao data pack** khỏi máy cá nhân và các công cụ đã upload nếu ban tổ chức yêu cầu.
-
-Vi phạm được xử lý theo quy định của khoá và có thể ảnh hưởng trực tiếp đến điểm của nhóm.
+| _TBD_ | Product/evidence |
+| _TBD_ | Backend/RAG |
+| _TBD_ | Frontend/demo |
+| _TBD_ | Eval/validation |

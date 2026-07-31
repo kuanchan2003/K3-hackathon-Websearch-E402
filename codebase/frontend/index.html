@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="VLearn Deep Dive — AI Tutor ưu tiên PDF khóa học và chỉ tìm web sau khi được cho phép."
+    />
+    <title>VLearn Deep Dive</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="VLearn Deep Dive">
+          <span class="brand-mark">V</span>
+          <span>
+            <strong>VLearn</strong>
+            <small>Deep Dive</small>
+          </span>
+        </a>
+        <div class="topbar-center">
+          <span class="eyebrow">AI THỰC CHIẾN</span>
+          <span class="topbar-separator"></span>
+          <span class="lesson-title">Nền tảng & tư duy sản phẩm AI</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="icon-button" id="metricsButton" title="Metrics" aria-label="Mở metrics">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 19V9m6 10V5m6 14v-7m4 7H2" />
+            </svg>
+          </button>
+          <div class="ai-state" id="aiState">
+            <span class="pulse"></span>
+            <span>Đang kiểm tra</span>
+          </div>
+          <div class="avatar" title="Học viên demo">HV</div>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="library-panel">
+          <div class="panel-heading">
+            <div>
+              <span class="overline">KHÔNG GIAN HỌC</span>
+              <h1>Thư viện bài học</h1>
+            </div>
+            <button class="icon-button subtle" id="refreshButton" title="Làm mới">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="course-card">
+            <div class="course-icon">AI</div>
+            <div>
+              <strong>AI Thực Chiến</strong>
+              <small>Khóa học đang hoạt động</small>
+            </div>
+            <span class="chevron">⌄</span>
+          </div>
+
+          <div class="section-label">
+            <span>TÀI LIỆU KHÓA HỌC</span>
+            <span class="count-badge" id="documentCount">0</span>
+          </div>
+
+          <div class="document-list" id="documentList">
+            <div class="skeleton-card"></div>
+            <div class="skeleton-card"></div>
+          </div>
+
+          <div class="empty-library hidden" id="emptyLibrary">
+            <div class="empty-icon">PDF</div>
+            <h2>Chưa có tài liệu</h2>
+            <p>Nạp bộ slide mẫu hoặc tải PDF của bạn lên để bắt đầu.</p>
+            <button class="secondary-button" id="seedButton">Nạp slide mẫu</button>
+          </div>
+
+          <div class="library-footer">
+            <label
+              class="upload-button"
+              for="pdfUpload"
+              role="button"
+              tabindex="0"
+              aria-label="Tải tài liệu PDF lên"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 16V4m0 0L7 9m5-5 5 5M4 15v4h16v-4" />
+              </svg>
+              <span>Tải PDF lên</span>
+            </label>
+            <input id="pdfUpload" type="file" accept="application/pdf,.pdf" hidden />
+            <p>PDF tối đa 50 MB · local-first</p>
+          </div>
+        </aside>
+
+        <section class="reader-panel">
+          <div class="reader-toolbar">
+            <div class="file-identity">
+              <div class="pdf-badge">PDF</div>
+              <div>
+                <strong id="activeFileName">Chọn một tài liệu</strong>
+                <span id="activeFileMeta">Chưa có PDF đang mở</span>
+              </div>
+            </div>
+            <div class="reader-controls">
+              <button class="tool-button" id="previousPage" aria-label="Trang trước">‹</button>
+              <label class="page-control">
+                <span class="sr-only">Trang dùng làm ngữ cảnh</span>
+                <input
+                  id="pageNumber"
+                  type="number"
+                  value="1"
+                  min="1"
+                  aria-label="Trang dùng làm ngữ cảnh"
+                />
+                <span>/ <b id="pageTotal">—</b></span>
+              </label>
+              <button class="tool-button" id="nextPage" aria-label="Trang sau">›</button>
+              <span class="toolbar-divider"></span>
+              <button class="tool-button text-tool" id="fitButton">Vừa trang</button>
+            </div>
+          </div>
+
+          <div class="reader-stage" id="readerStage">
+            <div class="reader-placeholder" id="readerPlaceholder">
+              <div class="placeholder-art">
+                <span></span><span></span><span></span>
+              </div>
+              <h2>Mở một tài liệu để Deep Dive</h2>
+              <p>AI Tutor sẽ luôn dùng PDF hiện tại làm nguồn chính thức trước.</p>
+            </div>
+            <iframe
+              id="pdfViewer"
+              class="pdf-viewer hidden"
+              title="Trình đọc PDF"
+            ></iframe>
+          </div>
+
+          <div class="selection-dock">
+            <div class="selection-icon">“</div>
+            <div class="selection-copy">
+              <label for="selectedText">Đoạn đang chọn trong PDF</label>
+              <textarea
+                id="selectedText"
+                rows="1"
+                maxlength="5000"
+                placeholder="Dán đoạn bạn đang bôi đen vào đây để AI ưu tiên đúng ngữ cảnh…"
+              ></textarea>
+            </div>
+            <button
+              class="clear-selection"
+              id="clearSelection"
+              title="Xóa đoạn chọn"
+              aria-label="Xóa đoạn văn bản đang chọn"
+            >×</button>
+          </div>
+        </section>
+
+        <aside class="tutor-panel">
+          <div class="tutor-header">
+            <div class="tutor-title">
+              <div class="tutor-orb">
+                <span></span>
+              </div>
+              <div>
+                <h2>AI Tutor</h2>
+                <p><span class="online-dot"></span> Local PDF trước</p>
+              </div>
+            </div>
+            <button class="icon-button subtle" id="newChatButton" title="Cuộc trò chuyện mới">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="trust-strip">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3l7 3v5c0 4.6-2.9 8.2-7 10-4.1-1.8-7-5.4-7-10V6l7-3z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            <span>Web Search mặc định tắt và cần bạn cho phép</span>
+          </div>
+
+          <div class="messages" id="messages" aria-live="polite">
+            <article class="message tutor-message welcome-message">
+              <div class="message-avatar">V</div>
+              <div class="message-body">
+                <p class="message-label">VLEARN TUTOR</p>
+                <div class="bubble">
+                  <h3>Chào bạn, mình đang đọc cùng bạn.</h3>
+                  <p>
+                    Hãy hỏi về trang hiện tại hoặc dán đoạn đã chọn. Mình sẽ trích dẫn đúng
+                    file và số trang; nếu PDF chưa đủ, mình sẽ xin phép trước khi tìm web.
+                  </p>
+                </div>
+              </div>
+            </article>
+            <div class="suggestion-grid" id="suggestions">
+              <button data-question="Tóm tắt trang này giúp tôi.">Tóm tắt trang này</button>
+              <button data-question="Giải thích khái niệm chính bằng một ví dụ đơn giản.">
+                Giải thích bằng ví dụ
+              </button>
+              <button data-question="Nội dung mới nhất về chủ đề này năm 2026 là gì?">
+                Tìm hiểu mới nhất
+              </button>
+            </div>
+          </div>
+
+          <div class="composer">
+            <div class="context-chip" id="contextChip">
+              <span class="chip-dot"></span>
+              <span>Chưa chọn PDF</span>
+            </div>
+            <div class="composer-box">
+              <textarea
+                id="questionInput"
+                rows="2"
+                maxlength="5000"
+                aria-label="Câu hỏi dành cho AI Tutor"
+                placeholder="Hỏi sâu hơn về nội dung đang học…"
+              ></textarea>
+              <button id="sendButton" class="send-button" aria-label="Gửi câu hỏi">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 12L20 4l-6 16-2.5-6.5L4 12zM11.5 13.5L20 4" />
+                </svg>
+              </button>
+            </div>
+            <div class="composer-meta">
+              <span><kbd>Enter</kbd> gửi · <kbd>Shift</kbd> + <kbd>Enter</kbd> xuống dòng</span>
+              <span id="charCount">0 / 5000</span>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <div class="toast-region" id="toastRegion" aria-live="assertive"></div>
+
+    <div class="modal-backdrop hidden" id="metricsModal">
+      <section class="metrics-modal" role="dialog" aria-modal="true" aria-labelledby="metricsTitle">
+        <div class="modal-header">
+          <div>
+            <span class="overline">OBSERVABILITY</span>
+            <h2 id="metricsTitle">Local-first metrics</h2>
+          </div>
+          <button class="icon-button" id="closeMetrics" aria-label="Đóng">×</button>
+        </div>
+        <div class="metric-grid" id="metricGrid"></div>
+        <h3 class="audit-title">Audit gần nhất</h3>
+        <div class="audit-list" id="auditList"></div>
+      </section>
+    </div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

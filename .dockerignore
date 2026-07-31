@@ -1,0 +1,13 @@
+.git
+.env
+.pytest_cache
+__pycache__
+*.py[cod]
+*.log
+eval/latest_results.json
+codebase/storage/*
+!codebase/storage/.gitkeep
+data/vlearn-pack/chatlog
+data/vlearn-pack/transcript
+tham-khao
+

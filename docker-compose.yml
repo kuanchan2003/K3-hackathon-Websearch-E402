@@ -1,0 +1,17 @@
+services:
+  vlearn:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      VLEARN_DATABASE_PATH: /app/codebase/storage/vlearn.db
+      VLEARN_STORAGE_DIR: /app/codebase/storage
+    volumes:
+      - vlearn-storage:/app/codebase/storage
+
+volumes:
+  vlearn-storage:
+
