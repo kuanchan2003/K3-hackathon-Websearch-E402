@@ -49,6 +49,35 @@ STOPWORDS = {
     "them",
 }
 
+SUMMARY_COMMAND_TERMS = {
+    "tom",
+    "tat",
+    "summarize",
+    "summary",
+    "slide",
+    "slides",
+    "trang",
+    "page",
+    "this",
+    "current",
+    "tai",
+    "lieu",
+    "document",
+    "deck",
+    "presentation",
+    "pdf",
+    "giup",
+    "toan",
+    "bo",
+    "ca",
+    "whole",
+    "entire",
+    "full",
+    "doan",
+    "chon",
+    "selected",
+}
+
 FRESHNESS_PATTERNS = (
     "mới nhất",
     "hiện nay",
@@ -95,6 +124,99 @@ def _meaningful_surface_terms(value: str) -> list[str]:
     ]
 
 
+def _is_summary_request(question: str) -> bool:
+    folded = fold_text(question)
+    return bool(
+        re.search(r"\btom\s+tat\b", folded)
+        or re.search(r"\bsummar(?:ize|ise|y)\b", folded)
+    )
+
+
+def _summary_scope(
+    question: str,
+    page_number: int | None,
+    selected_text: str | None = None,
+) -> str | None:
+    if not _is_summary_request(question):
+        return None
+    folded = fold_text(question)
+    explicit_selection = bool(
+        re.search(
+            r"\b(doan|phan|van ban)\s+(nay|da chon|duoc chon)\b",
+            folded,
+        )
+        or re.search(
+            r"\b(selected text|selection|this selection|this passage)\b",
+            folded,
+        )
+    )
+    if explicit_selection:
+        return "selection"
+    whole_document = bool(
+        re.search(
+            r"\b(toan bo|ca|full|entire)\s+"
+            r"(tai lieu|bo slide|slide|slide deck|document|deck|presentation|pdf)\b",
+            folded,
+        )
+        or re.search(
+            r"\b(whole document|whole deck|entire document|entire deck)\b",
+            folded,
+        )
+    )
+    explicit_page = bool(
+        re.search(
+            r"\b(trang(?: nay|\s+\d+)?|slide nay|this page|this slide|"
+            r"current page|current slide|page\s+\d+)\b",
+            folded,
+        )
+    )
+    explicit_document = bool(
+        re.search(
+            r"\b(tai lieu(?: nay)?|bo slide|slide deck|document(?: nay)?|"
+            r"this document|this deck|deck|presentation|pdf)\b",
+            folded,
+        )
+    )
+    if whole_document or (explicit_document and not explicit_page):
+        return "document"
+    if explicit_page:
+        return "page"
+    return "page" if page_number is not None else "document"
+
+
+def _selection_from_extracted_page(
+    page_text: str,
+    selected_text: str,
+) -> str | None:
+    """Map a client selection back to text stored for the cited PDF page."""
+    normalized_page = re.sub(r"\s+", " ", page_text).strip()
+    normalized_selection = re.sub(r"\s+", " ", selected_text).strip()
+    if not normalized_page or not normalized_selection:
+        return None
+    folded_page = fold_text(normalized_page)
+    folded_selection = fold_text(normalized_selection)
+    start = folded_page.find(folded_selection)
+    if start < 0:
+        return None
+    # Vietnamese accent folding preserves one code point per visible letter.
+    # Guard the assumption so a future normalization change cannot cite a
+    # client-supplied string as PDF evidence.
+    end = start + len(folded_selection)
+    if len(folded_page) != len(normalized_page) or end > len(normalized_page):
+        return None
+    extracted = normalized_page[start:end]
+    return extracted if fold_text(extracted) == folded_selection else None
+
+
+def _summary_topic_terms(value: str) -> list[str]:
+    """Return only topical terms, excluding words that merely request a summary."""
+    return [
+        term
+        for term in _meaningful_surface_terms(value)
+        if fold_text(term) not in SUMMARY_COMMAND_TERMS
+    ]
+
+
 def route_query(
     question: str,
     selected_text: str | None,
@@ -102,15 +224,43 @@ def route_query(
     page_number: int | None,
 ) -> dict[str, Any]:
     normalized = question.lower().strip()
+    folded = fold_text(normalized)
+    summary_requested = _is_summary_request(question)
     freshness = any(pattern in normalized for pattern in FRESHNESS_PATTERNS)
     external = any(pattern in normalized for pattern in EXTERNAL_PATTERNS)
     unsafe = any(pattern in normalized for pattern in UNSAFE_PATTERNS)
     unsupported_action = any(
         pattern in normalized for pattern in UNSUPPORTED_ACTION_PATTERNS
     )
-    deictic = bool(re.search(r"\b(phần này|đoạn này|cái này|this part|this)\b", normalized))
-    ambiguous = len(tokenize(question)) <= 2 or (
-        deictic and not (selected_text or (document_id and page_number))
+    deictic = bool(
+        re.search(
+            r"\b(phan nay|doan nay|cai nay|trang nay|slide nay|"
+            r"this part|this page|this slide|this)\b",
+            folded,
+        )
+    )
+    summary_scope = _summary_scope(question, page_number, selected_text)
+    summary_context_missing = bool(
+        summary_requested
+        and (
+            not document_id
+            or (
+                summary_scope in {"page", "selection"}
+                and page_number is None
+            )
+            or (
+                summary_scope == "selection"
+                and not (selected_text and selected_text.strip())
+            )
+        )
+    )
+    ambiguous = summary_context_missing or (
+        len(tokenize(question)) <= 2
+        and not (summary_requested and document_id)
+    ) or (
+        deictic
+        and not (selected_text or (document_id and page_number))
+        and not (summary_requested and document_id)
     )
 
     if unsafe:
@@ -123,12 +273,12 @@ def route_query(
         intent = "latest_information"
     elif external:
         intent = "research_request"
+    elif summary_requested:
+        intent = f"summarize_{summary_scope}"
     elif selected_text:
         intent = "explain_selected_text"
     elif deictic and document_id and page_number:
         intent = "explain_current_page"
-    elif "tóm tắt" in normalized or "summarize" in normalized:
-        intent = "summarize_page" if page_number else "summarize_document"
     elif "ví dụ" in normalized:
         intent = "example_request"
     else:
@@ -148,6 +298,10 @@ def route_query(
             token
             for token in unique_preserving(tokenize(question))
             if token not in STOPWORDS
+            and (
+                not summary_requested
+                or token not in SUMMARY_COMMAND_TERMS
+            )
         ][:12],
     }
 
@@ -325,6 +479,145 @@ def _rank_chunks(
     return selected, dense_mode
 
 
+def _direct_page_evidence(
+    current_document: dict[str, Any],
+    page: dict[str, Any],
+    chunk: dict[str, Any] | None,
+    *,
+    evidence_text: str | None = None,
+) -> dict[str, Any]:
+    """Build answer evidence from the exact extracted page text.
+
+    A matching page-level chunk is retained when available so existing citation
+    identifiers remain stable. The document page id is a safe fallback for older
+    indexes that do not contain one chunk per page.
+    """
+    page_number = int(page["page_number"])
+    clean_text = str(evidence_text or page.get("clean_text") or "").strip()
+    evidence = dict(chunk or {})
+    evidence.update(
+        {
+            "chunk_id": evidence.get("chunk_id") or page["page_id"],
+            "document_id": current_document["document_id"],
+            "course_id": current_document["course_id"],
+            "lesson_id": evidence.get("lesson_id")
+            or current_document.get("lesson_id"),
+            "module_id": evidence.get("module_id")
+            or current_document.get("module_id"),
+            "page_start": page_number,
+            "page_end": page_number,
+            "section": evidence.get("section") or f"Trang {page_number}",
+            "content": clean_text,
+            "text": clean_text,
+            "content_type": "page",
+            "token_count": len(tokenize(clean_text)),
+            "extraction_confidence": float(
+                page.get("extraction_confidence") or 0.0
+            ),
+            "embedding_version": evidence.get("embedding_version"),
+            "embedding_json": evidence.get("embedding_json"),
+            "file_name": current_document["file_name"],
+            "quality_score": float(
+                current_document.get("quality_score") or 0.0
+            ),
+            "is_official_course_content": current_document.get(
+                "is_official_course_content", 1
+            ),
+            "index_status": current_document["index_status"],
+            "source_type": "local_pdf",
+            "source_authority": (
+                1.0
+                if current_document.get("is_official_course_content")
+                else 0.7
+            ),
+            "dense_score": 0.0,
+            "semantic_score": 1.0,
+            "lexical_score": 1.0,
+            "keyword_score": 1.0,
+            "selected_text_alignment": 0.0,
+            "rerank_score": 1.0,
+            "direct_page": True,
+        }
+    )
+    return evidence
+
+
+def _representative_document_chunks(
+    chunks: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select chunks spread from the beginning through the end of a document."""
+    ordered = sorted(
+        chunks,
+        key=lambda item: (
+            int(item.get("page_start") or 0),
+            int(item.get("page_end") or 0),
+            int(item.get("chunk_index") or 0),
+            str(item.get("chunk_id") or ""),
+        ),
+    )
+    if not ordered or limit <= 0:
+        return []
+    count = min(len(ordered), limit)
+    if count == 1:
+        indexes = [0]
+    else:
+        indexes = [
+            round(position * (len(ordered) - 1) / (count - 1))
+            for position in range(count)
+        ]
+    representatives: list[dict[str, Any]] = []
+    seen_indexes: set[int] = set()
+    for index in indexes:
+        if index in seen_indexes:
+            continue
+        seen_indexes.add(index)
+        item = dict(ordered[index])
+        item.update(
+            {
+                "text": item["content"],
+                "dense_score": 0.0,
+                "semantic_score": 1.0,
+                "lexical_score": 1.0,
+                "keyword_score": 1.0,
+                "selected_text_alignment": 0.0,
+                "rerank_score": 1.0,
+                "representative_document_chunk": True,
+            }
+        )
+        representatives.append(item)
+    return representatives
+
+
+def _coverage_for_evidence(
+    query_terms: list[str],
+    evidence: list[dict[str, Any]],
+    *,
+    scoped_summary: bool = False,
+) -> float:
+    evidence_sets = [
+        set(tokenize_surface(item["text"])) for item in evidence[:5]
+    ]
+    meaningful_terms = set(query_terms)
+    if not meaningful_terms:
+        return 1.0 if scoped_summary and evidence else 0.0
+    evidence_tokens = set().union(*evidence_sets) if evidence_sets else set()
+    union_coverage = (
+        len(meaningful_terms.intersection(evidence_tokens))
+        / len(meaningful_terms)
+    )
+    best_coverage = max(
+        (
+            len(meaningful_terms.intersection(item_tokens))
+            / len(meaningful_terms)
+            for item_tokens in evidence_sets
+        ),
+        default=0.0,
+    )
+    return 0.7 * best_coverage + 0.3 * union_coverage
+
+
 def retrieve_local(
     question: str,
     course_id: str,
@@ -338,6 +631,21 @@ def retrieve_local(
     database_path: Path | None = None,
     top_k: int = 8,
 ) -> dict[str, Any]:
+    summary_requested = _is_summary_request(question)
+    summary_scope = _summary_scope(question, page_number, selected_text)
+    summarize_page = bool(
+        summary_scope == "page" and document_id and page_number
+    )
+    summarize_selection = bool(
+        summary_scope == "selection"
+        and document_id
+        and page_number
+        and selected_text
+        and selected_text.strip()
+    )
+    summarize_document = bool(
+        summary_scope == "document" and document_id
+    )
     with db(database_path) as connection:
         document_sql = """
             SELECT * FROM course_documents
@@ -371,6 +679,14 @@ def retrieve_local(
                 current_document["extraction_status"]
                 in {"NO_TEXT_LAYER", "DOCUMENT_UNAVAILABLE"}
                 or page_number in affected
+                or (
+                    summarize_document
+                    and (
+                        current_document["extraction_status"]
+                        == "EXTRACTION_PARTIAL"
+                        or bool(affected)
+                    )
+                )
             ):
                 return {
                     "retrieval_status": "EXTRACTION_FAILURE",
@@ -391,22 +707,106 @@ def retrieve_local(
                 }
             page_context_requested = bool(
                 re.search(
-                    r"\b(phần này|đoạn này|cái này|this part|trang này)\b",
-                    question.lower(),
+                    r"\b(phan nay|doan nay|cai nay|trang nay|slide nay|"
+                    r"this part|this page|this slide)\b",
+                    fold_text(question),
                 )
-                or "tóm tắt trang" in question.lower()
-                or "summarize this page" in question.lower()
+                or summarize_page
+                or summarize_selection
             )
             if page_number and page_context_requested:
                 page_row = connection.execute(
                     """
-                    SELECT clean_text FROM document_pages
+                    SELECT page_id, document_id, page_number, clean_text,
+                           extraction_confidence, status
+                    FROM document_pages
                     WHERE document_id = ? AND page_number = ?
                       AND status = 'EXTRACTED'
                     """,
                     (document_id, page_number),
                 ).fetchone()
-                page_context = page_row["clean_text"] if page_row else ""
+                page_context = (
+                    str(page_row["clean_text"] or "").strip()
+                    if page_row
+                    else ""
+                )
+                if (summarize_page or summarize_selection) and not page_context:
+                    return {
+                        "retrieval_status": "EXTRACTION_FAILURE",
+                        "documents": [],
+                        "affected_pages": [page_number],
+                        "extraction_status": "EMPTY_EXTRACTED_PAGE",
+                        "top_score": 0.0,
+                        "coverage_score": 0.0,
+                        "retrieval_confidence": "none",
+                        "page_context_used": False,
+                        "summary_target": summary_scope,
+                    }
+                if (summarize_page or summarize_selection) and page_row:
+                    extracted_selection = None
+                    if summarize_selection:
+                        extracted_selection = _selection_from_extracted_page(
+                            page_context,
+                            selected_text or "",
+                        )
+                        if not extracted_selection:
+                            return {
+                                "retrieval_status": "SUCCESS",
+                                "documents": [],
+                                "top_score": 0.0,
+                                "coverage_score": 0.0,
+                                "retrieval_confidence": "none",
+                                "retrieval_mode": "direct_selection",
+                                "page_context_used": True,
+                                "summary_target": "selection",
+                                "selection_context_mismatch": True,
+                            }
+                    exact_chunk_rows = connection.execute(
+                        """
+                        SELECT c.*, d.file_name, d.quality_score,
+                               d.is_official_course_content, d.index_status
+                        FROM document_chunks c
+                        JOIN course_documents d
+                          ON d.document_id = c.document_id
+                        WHERE c.document_id = ?
+                          AND c.page_start = ? AND c.page_end = ?
+                          AND d.active = 1 AND d.index_status = 'ACTIVE'
+                        ORDER BY c.token_count DESC, c.chunk_index ASC
+                        """,
+                        (document_id, page_number, page_number),
+                    ).fetchall()
+                    exact_chunk_row = None
+                    if (
+                        not summarize_selection
+                        and len(exact_chunk_rows) == 1
+                        and tokenize(exact_chunk_rows[0]["content"])
+                        == tokenize(page_context)
+                    ):
+                        exact_chunk_row = exact_chunk_rows[0]
+                    direct_evidence = _direct_page_evidence(
+                        current_document,
+                        dict(page_row),
+                        dict(exact_chunk_row) if exact_chunk_row else None,
+                        evidence_text=(
+                            extracted_selection
+                            if summarize_selection
+                            else page_context
+                        ),
+                    )
+                    return {
+                        "retrieval_status": "SUCCESS",
+                        "documents": [direct_evidence],
+                        "top_score": 1.0,
+                        "coverage_score": 1.0,
+                        "retrieval_confidence": "high",
+                        "retrieval_mode": (
+                            "direct_selection"
+                            if summarize_selection
+                            else "direct_page"
+                        ),
+                        "page_context_used": True,
+                        "summary_target": summary_scope,
+                    }
 
         chunk_sql = """
             SELECT c.*, d.file_name, d.quality_score,
@@ -416,10 +816,13 @@ def retrieve_local(
             WHERE c.course_id = ? AND d.active = 1 AND d.index_status = 'ACTIVE'
         """
         chunk_params: list[Any] = [course_id]
-        if lesson_id:
+        if document_id:
+            chunk_sql += " AND c.document_id = ?"
+            chunk_params.append(document_id)
+        if lesson_id and not document_id:
             chunk_sql += " AND (c.lesson_id = ? OR c.lesson_id IS NULL)"
             chunk_params.append(lesson_id)
-        if module_id:
+        if module_id and not document_id:
             chunk_sql += " AND (c.module_id = ? OR c.module_id IS NULL)"
             chunk_params.append(module_id)
         chunks = [
@@ -441,6 +844,32 @@ def retrieve_local(
         chunk["source_authority"] = (
             1.0 if chunk["is_official_course_content"] else 0.7
         )
+    if summarize_document:
+        # prepare_rag_evidence currently accepts at most five local records; use
+        # those slots to cover the entire requested document instead of returning
+        # the three chunks most similar to the command "tóm tắt".
+        representative = _representative_document_chunks(
+            chunks,
+            limit=min(max(top_k, 1), 5),
+        )
+        topic_terms = _summary_topic_terms(
+            " ".join((question, selected_text or ""))
+        )
+        coverage = _coverage_for_evidence(
+            topic_terms,
+            representative,
+            scoped_summary=True,
+        )
+        return {
+            "retrieval_status": "SUCCESS",
+            "documents": representative,
+            "top_score": 1.0 if representative else 0.0,
+            "coverage_score": round(coverage, 4),
+            "retrieval_confidence": "high" if representative else "none",
+            "retrieval_mode": "representative_document",
+            "page_context_used": False,
+            "summary_target": "document",
+        }
     ranked, retrieval_mode = _rank_chunks(
         question,
         chunks,
@@ -451,30 +880,19 @@ def retrieve_local(
         page_number=page_number,
         top_k=top_k,
     )
-    query_terms = _meaningful_surface_terms(
-        " ".join(
-            (question, selected_text or "", conversation_context or "")
-        )
+    coverage_input = " ".join(
+        (question, selected_text or "", conversation_context or "")
     )
-    evidence_sets = [
-        set(tokenize_surface(item["text"])) for item in ranked[:3]
-    ]
-    evidence_tokens = set().union(*evidence_sets) if evidence_sets else set()
-    meaningful_terms = set(query_terms)
-    union_coverage = (
-        len(meaningful_terms.intersection(evidence_tokens)) / len(meaningful_terms)
-        if meaningful_terms
-        else 1.0 if page_context else 0.0
+    query_terms = (
+        _summary_topic_terms(coverage_input)
+        if summary_requested
+        else _meaningful_surface_terms(coverage_input)
     )
-    best_coverage = max(
-        (
-            len(meaningful_terms.intersection(item_tokens))
-            / len(meaningful_terms)
-            for item_tokens in evidence_sets
-        ),
-        default=0.0,
-    ) if meaningful_terms else 1.0 if page_context else 0.0
-    coverage = 0.7 * best_coverage + 0.3 * union_coverage
+    coverage = _coverage_for_evidence(
+        query_terms,
+        ranked[:3],
+        scoped_summary=bool(page_context or (summary_requested and document_id)),
+    )
     top_score = ranked[0]["rerank_score"] if ranked else 0.0
     confidence = "high" if top_score >= 0.58 else "medium" if top_score >= 0.33 else "low"
     return {
@@ -485,6 +903,9 @@ def retrieve_local(
         "retrieval_confidence": confidence,
         "retrieval_mode": retrieval_mode,
         "page_context_used": bool(page_context),
+        "summary_target": (
+            summary_scope if summary_requested else None
+        ),
     }
 
 
@@ -636,6 +1057,21 @@ def evaluate_quality(
     selected_text: str | None,
 ) -> dict[str, Any]:
     health = retrieval["retrieval_status"]
+    if (
+        health == "NO_LOCAL_DOCUMENTS"
+        and str(router.get("intent") or "").startswith("summarize_")
+    ):
+        return {
+            "status": "AMBIGUOUS",
+            "local_confidence": 0.0,
+            "covered_aspects": [],
+            "missing_aspects": [],
+            "retrieval_health": health,
+            "extraction_health": "unknown",
+            "freshness_required": False,
+            "web_search_recommended": False,
+            "reason": "Không tìm thấy tài liệu local được yêu cầu trong khóa học.",
+        }
     if health in {"EXTRACTION_FAILURE", "INDEX_NOT_READY", "RETRIEVAL_FAILURE"}:
         return {
             "status": health,
@@ -684,8 +1120,72 @@ def evaluate_quality(
             "web_search_recommended": False,
             "reason": "Câu hỏi chưa đủ ngữ cảnh để xác định phần tài liệu.",
         }
+    if retrieval.get("selection_context_mismatch"):
+        return {
+            "status": "AMBIGUOUS",
+            "local_confidence": 0.0,
+            "covered_aspects": [],
+            "missing_aspects": [],
+            "retrieval_health": "SUCCESS",
+            "extraction_health": "healthy",
+            "freshness_required": False,
+            "web_search_recommended": False,
+            "reason": (
+                "Đoạn được chọn không khớp text đã trích xuất của trang hiện tại."
+            ),
+        }
 
     evidence = retrieval["documents"]
+    summary_target = retrieval.get("summary_target")
+    summary_is_grounded = bool(
+        router.get("intent")
+        in {"summarize_page", "summarize_selection", "summarize_document"}
+        and document_id
+        and evidence
+        and all(item.get("document_id") == document_id for item in evidence)
+        and (
+            (
+                summary_target in {"page", "selection"}
+                and page_number
+                and retrieval.get("page_context_used")
+                and evidence[0].get("page_start") == page_number
+                and evidence[0].get("page_end") == page_number
+            )
+            or (
+                summary_target == "document"
+                and retrieval.get("retrieval_mode")
+                == "representative_document"
+            )
+        )
+    )
+    if summary_is_grounded:
+        evidence_terms = set(
+            tokenize(" ".join(item["text"] for item in evidence))
+        )
+        covered = [
+            term for term in router["keywords"] if term in evidence_terms
+        ]
+        missing = [
+            term for term in router["keywords"] if term not in evidence_terms
+        ]
+        return {
+            "status": "LOCAL_ANSWERABLE",
+            "local_confidence": 1.0,
+            "covered_aspects": covered,
+            "missing_aspects": missing,
+            "retrieval_health": "SUCCESS",
+            "extraction_health": "healthy",
+            "freshness_required": False,
+            "web_search_recommended": False,
+            "reason": (
+                "Đã lấy trực tiếp đoạn được chọn trên trang."
+                if summary_target == "selection"
+                else "Đã lấy trực tiếp text trang được yêu cầu."
+                if summary_target == "page"
+                else "Đã lấy các phần đại diện của đúng tài liệu được yêu cầu."
+            ),
+        }
+
     top = evidence[0] if evidence else {}
     top_score = retrieval["top_score"]
     coverage = retrieval["coverage_score"]

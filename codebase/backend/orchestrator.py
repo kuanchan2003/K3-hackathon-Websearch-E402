@@ -7,16 +7,20 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from urllib.parse import urlparse
 
 from .ai_service import (
     CRAWLED_PROMPT_VERSION,
     LOCAL_PROMPT_VERSION,
+    OpenRouterError,
     WEB_PROMPT_VERSION,
+    build_web_search_plan,
     citation_records,
     generate_grounded_answer,
     generate_web_answer,
+    validate_web_citations,
 )
 from .config import settings
 from .database import audit, db, utc_now
@@ -45,6 +49,12 @@ def _trace(stage: str, status: str, **detail: Any) -> dict[str, Any]:
 
 def _query_hash(question: str) -> str:
     return hashlib.sha256(question.strip().lower().encode("utf-8")).hexdigest()
+
+
+def _web_missing_context(missing: list[str]) -> str:
+    if missing:
+        return "Chỉ bổ sung các khía cạnh còn thiếu: " + ", ".join(missing[:8])
+    return "Kho tri thức hiện có chưa có đủ bằng chứng cho câu hỏi này."
 
 
 def _recent_conversation_context(
@@ -201,6 +211,67 @@ def _save_crawled_evidence(
         )
 
 
+def _save_web_fetch_attempts(
+    connection: sqlite3.Connection,
+    run_id: str,
+    request_id: str,
+    attempts: list[dict[str, Any]],
+) -> None:
+    if not attempts:
+        return
+    connection.executemany(
+        """
+        INSERT OR REPLACE INTO web_fetch_attempts(
+            attempt_id, run_id, request_id, candidate_rank,
+            requested_url, requested_domain, final_url, final_domain,
+            provider, status, error_code, provider_called,
+            provider_status_code, initial_status_code, content_type,
+            response_bytes, content_chars, selected_chars,
+            full_content_hash, selected_content_hash, credits, render_js,
+            policy_version, latency_ms, started_at, completed_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
+        )
+        """,
+        [
+            (
+                stable_id(
+                    "fetch",
+                    f"{run_id}:{attempt.get('candidate_rank', index)}",
+                ),
+                run_id,
+                request_id,
+                int(attempt.get("candidate_rank") or index),
+                attempt.get("requested_url"),
+                attempt.get("requested_domain"),
+                attempt.get("final_url"),
+                attempt.get("final_domain"),
+                attempt.get("provider") or "ScrapingBee",
+                attempt.get("status") or "failed",
+                attempt.get("error_code"),
+                int(bool(attempt.get("provider_called"))),
+                attempt.get("provider_status_code"),
+                attempt.get("initial_status_code"),
+                attempt.get("content_type"),
+                attempt.get("response_bytes"),
+                int(attempt.get("content_chars") or 0),
+                int(attempt.get("selected_chars") or 0),
+                attempt.get("full_content_hash"),
+                attempt.get("selected_content_hash"),
+                attempt.get("credits"),
+                int(bool(attempt.get("render_js"))),
+                attempt.get("policy_version"),
+                int(attempt.get("latency_ms") or 0),
+                attempt.get("started_at") or utc_now(),
+                attempt.get("completed_at") or utc_now(),
+            )
+            for index, attempt in enumerate(attempts, start=1)
+            if attempt.get("requested_url")
+        ],
+    )
+
+
 def _validate_local_citations(
     citations: list[dict[str, Any]],
     *,
@@ -251,10 +322,27 @@ def _validate_local_citations(
                     end,
                 ),
             ).fetchone()
+            extracted_page = None
+            if chunk is None and start == end:
+                # Direct page summaries can use document_pages as first-class
+                # evidence when an older index has no page-level chunk.
+                extracted_page = connection.execute(
+                    """
+                    SELECT 1 FROM document_pages
+                    WHERE page_id = ? AND document_id = ?
+                      AND page_number = ? AND status = 'EXTRACTED'
+                      AND LENGTH(TRIM(clean_text)) > 0
+                    """,
+                    (
+                        citation.get("chunk_id"),
+                        citation["document_id"],
+                        start,
+                    ),
+                ).fetchone()
             if (
                 page_count
                 and page_count["count"] == end - start + 1
-                and chunk
+                and (chunk or extracted_page)
             ):
                 valid.append(citation)
     return valid
@@ -386,6 +474,10 @@ def handle_query(
     )
 
     status = quality["status"]
+    web_recommended = bool(
+        status in CONSENT_ELIGIBLE
+        and quality.get("web_search_recommended", False)
+    )
     local_evidence = retrieval.get("documents", [])
     local_candidates = (
         local_evidence
@@ -413,7 +505,7 @@ def handle_query(
     }
     if (
         query.use_crawled_content
-        and status in CONSENT_ELIGIBLE
+        and web_recommended
         and retrieval["retrieval_status"] in {"SUCCESS", "NO_LOCAL_DOCUMENTS"}
     ):
         try:
@@ -534,7 +626,7 @@ def handle_query(
         answer_mode = "local_plus_crawled_web"
     elif resolved_by_crawl:
         answer_mode = "crawled_web_only"
-    elif status in CONSENT_ELIGIBLE:
+    elif web_recommended:
         answer_mode = "local_limited"
     else:
         answer_mode = None
@@ -666,11 +758,70 @@ def handle_query(
             "answer": generated_answer,
             "citations": citations,
         }
-    if status in CONSENT_ELIGIBLE:
+    if (
+        web_recommended
+        and query.use_crawled_content
+        and crawled_retrieval["retrieval_status"] == "RETRIEVAL_FAILURE"
+    ):
+        return {
+            **common,
+            "status": "system_error",
+            "answer_mode": "local_limited",
+            "answer": generated_answer,
+            "message": (
+                "Kho nội dung web đã crawl đang gặp lỗi. Hệ thống không tự động "
+                "thay lỗi này bằng live Web Search."
+            ),
+            "citations": citations,
+        }
+    if web_recommended:
         if not generated_answer:
             generated_answer = (
                 "Theo tài liệu khóa học: chưa tìm thấy bằng chứng đủ liên quan để "
                 "trả lời câu hỏi này."
+            )
+        web_context = _web_missing_context(quality["missing_aspects"])
+        web_plan = build_web_search_plan(query.message, web_context)
+        web_plan["consent_ttl_minutes"] = settings.consent_ttl_minutes
+        web_plan["single_use"] = True
+        if (
+            web_plan.get("content_fetch_required")
+            and not web_plan.get("content_fetch_provider")
+        ):
+            return {
+                **common,
+                "status": "web_unavailable",
+                "answer_mode": "local_limited",
+                "answer": generated_answer,
+                "message": (
+                    "SCRAPINGBEE_REQUIRED đang bật nhưng SCRAPINGBEE_API_KEY "
+                    "chưa được cấu hình; hệ thống chưa tạo yêu cầu consent."
+                ),
+                "citations": citations,
+            }
+        fetch_disclosure = (
+            " ScrapingBee sẽ nhận tối đa "
+            f"{web_plan['content_fetch_max_pages']} URL công khai đã qua policy "
+            "để lấy main content; dịch vụ này không nhận câu hỏi hay nội dung PDF. "
+            "Excerpt đã làm sạch từ trang sẽ được gửi tiếp tới OpenRouter để "
+            "GPT-4o mini tổng hợp. ScrapingBee có thể xử lý metadata của request "
+            "theo chính sách lưu giữ của họ."
+            if web_plan.get("content_fetch_provider") == "ScrapingBee"
+            else ""
+        )
+        with db(database_path) as connection:
+            connection.execute(
+                """
+                UPDATE tutor_requests
+                SET web_search_plan_hash = ?, web_search_plan_json = ?
+                WHERE request_id = ? AND user_id = ?
+                """,
+                (
+                    web_plan["query_hash"],
+                    json.dumps(web_plan, ensure_ascii=False),
+                    request_id,
+                    user_id,
+                ),
             )
         return {
             **common,
@@ -680,9 +831,21 @@ def handle_query(
             "missing_information": quality["missing_aspects"],
             "consent_message": (
                 "Kho PDF và nội dung web đã crawl chưa đề cập đầy đủ nội dung này. "
-                "Bạn có muốn tìm thêm bằng live Web Search không?"
+                "Nếu đồng ý, truy vấn đã làm sạch hiển thị trong web_search_plan sẽ "
+                "được gửi một lần tới OpenRouter/engine tìm kiếm; PDF, đoạn bôi đen "
+                "và lịch sử hội thoại không được gửi trong lượt tìm kiếm."
+                f"{fetch_disclosure}"
             ),
+            "web_search_plan": web_plan,
             "citations": citations,
+        }
+    if status == "OUT_OF_SCOPE":
+        return {
+            **common,
+            "status": "refused",
+            "answer_mode": "unsupported_action",
+            "message": quality["reason"],
+            "citations": [],
         }
     if status == "AMBIGUOUS":
         return {
@@ -794,10 +957,31 @@ def handle_consent(
             "scope_status": "CONSENT_INVALID",
             "message": "Yêu cầu này không đủ điều kiện chạy Web Search.",
         }
+    if request["course_id"] not in settings.allowed_courses:
+        return {
+            "request_id": decision.request_id,
+            "status": "forbidden",
+            "scope_status": "PERMISSION_DENIED",
+            "message": "Bạn không còn quyền truy cập khóa học này.",
+        }
+    with db(database_path) as connection:
+        terminal_run = connection.execute(
+            """
+            SELECT r.status, r.result_json
+            FROM web_search_runs r
+            JOIN web_consents c ON c.consent_id = r.consent_id
+            WHERE r.request_id = ? AND c.user_id = ?
+              AND r.status IN ('SUCCEEDED', 'FAILED')
+            """,
+            (decision.request_id, user_id),
+        ).fetchone()
+    if terminal_run and terminal_run["result_json"]:
+        return json.loads(terminal_run["result_json"])
 
     now = datetime.now(timezone.utc)
     expires = now + timedelta(minutes=settings.consent_ttl_minutes)
     consent_id = f"cons_{uuid.uuid4().hex[:18]}"
+    run_id = f"web_{uuid.uuid4().hex[:18]}"
     request_created_at = datetime.fromisoformat(request["created_at"])
     if now > request_created_at + timedelta(minutes=settings.consent_ttl_minutes):
         return {
@@ -806,21 +990,69 @@ def handle_consent(
             "scope_status": "CONSENT_EXPIRED",
             "message": "Yêu cầu consent đã hết hạn; hãy gửi lại câu hỏi.",
         }
+    missing = json.loads(request["missing_information"] or "[]")
+    web_context = _web_missing_context(missing)
+    current_plan = build_web_search_plan(request["question"], web_context)
+    if request.get("web_search_plan_json"):
+        try:
+            plan = json.loads(request["web_search_plan_json"])
+        except (TypeError, json.JSONDecodeError):
+            return {
+                "request_id": decision.request_id,
+                "status": "consent_rejected",
+                "scope_status": "CONSENT_PLAN_INVALID",
+                "message": "Kế hoạch Web Search đã lưu không hợp lệ; hãy gửi lại câu hỏi.",
+            }
+        if (
+            plan.get("query_hash") != request.get("web_search_plan_hash")
+            or current_plan["query_hash"] != request.get("web_search_plan_hash")
+        ):
+            return {
+                "request_id": decision.request_id,
+                "status": "consent_rejected",
+                "scope_status": "CONSENT_PLAN_CHANGED",
+                "message": (
+                    "Cấu hình hoặc truy vấn Web Search đã thay đổi từ lúc xin phép; "
+                    "hãy gửi lại câu hỏi để xem kế hoạch mới."
+                ),
+            }
+    else:
+        plan = current_plan
+    existing_run_status: str | None = None
     with db(database_path) as connection:
         existing_consent = connection.execute(
             """
-            SELECT status FROM web_consents
-            WHERE request_id = ? AND user_id = ?
+            SELECT c.consent_id, c.status AS consent_status, c.expires_at,
+                   r.run_id, r.status AS run_status, r.result_json
+            FROM web_consents c
+            LEFT JOIN web_search_runs r ON r.consent_id = c.consent_id
+            WHERE c.request_id = ? AND c.user_id = ?
             """,
             (decision.request_id, user_id),
         ).fetchone()
         if existing_consent:
-            return {
-                "request_id": decision.request_id,
-                "status": "consent_rejected",
-                "scope_status": "CONSENT_ALREADY_RECORDED",
-                "message": "Quyết định consent cho câu hỏi này đã được ghi nhận.",
-            }
+            cached = existing_consent["result_json"]
+            if cached and existing_consent["run_status"] in {"SUCCEEDED", "FAILED"}:
+                return json.loads(cached)
+            if (
+                existing_consent["consent_status"] == "granted"
+                and existing_consent["run_status"] == "AUTHORIZED"
+                and existing_consent["expires_at"] > now.isoformat()
+            ):
+                consent_id = existing_consent["consent_id"]
+                run_id = existing_consent["run_id"]
+                existing_run_status = "AUTHORIZED"
+            else:
+                return {
+                    "request_id": decision.request_id,
+                    "status": "consent_rejected",
+                    "scope_status": (
+                        "WEB_SEARCH_IN_PROGRESS"
+                        if existing_consent["run_status"] == "RUNNING"
+                        else "CONSENT_ALREADY_RECORDED"
+                    ),
+                    "message": "Quyết định consent cho câu hỏi này đã được ghi nhận.",
+                }
         if request["answer_mode"] != "local_limited":
             return {
                 "request_id": decision.request_id,
@@ -828,36 +1060,94 @@ def handle_consent(
                 "scope_status": "CONSENT_INVALID",
                 "message": "Yêu cầu này đã được trả lời từ kho tri thức hiện có.",
             }
-        try:
-            connection.execute(
-                """
-                INSERT INTO web_consents(
-                    consent_id, request_id, user_id, status, scope, query_hash,
-                    created_at, expires_at
-                ) VALUES (?, ?, ?, ?, 'single_query', ?, ?, ?)
-                """,
-                (
-                    consent_id,
-                    decision.request_id,
-                    user_id,
-                    decision.decision,
-                    _query_hash(request["question"]),
-                    now.isoformat(),
-                    expires.isoformat(),
-                ),
-            )
-        except sqlite3.IntegrityError:
-            return {
-                "request_id": decision.request_id,
-                "status": "consent_rejected",
-                "scope_status": "CONSENT_ALREADY_RECORDED",
-                "message": "Quyết định consent cho câu hỏi này đã được ghi nhận.",
-            }
+        if existing_run_status is None:
+            if decision.decision == "granted":
+                cutoff = (now - timedelta(hours=1)).isoformat()
+                recent_runs = connection.execute(
+                    """
+                    SELECT COUNT(*) FROM web_search_runs
+                    WHERE user_id = ? AND started_at >= ?
+                    """,
+                    (user_id, cutoff),
+                ).fetchone()[0]
+                if recent_runs >= getattr(
+                    settings, "web_search_max_runs_per_hour", 10
+                ):
+                    return {
+                        "request_id": decision.request_id,
+                        "status": "consent_rejected",
+                        "scope_status": "WEB_SEARCH_QUOTA_EXCEEDED",
+                        "message": (
+                            "Bạn đã đạt giới hạn lượt Web Search trong một giờ; "
+                            "vui lòng thử lại sau."
+                        ),
+                    }
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO web_consents(
+                        consent_id, request_id, user_id, status, scope, query_hash,
+                        search_query_hash, plan_version, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, 'single_query', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        consent_id,
+                        decision.request_id,
+                        user_id,
+                        decision.decision,
+                        _query_hash(request["question"]),
+                        plan["query_hash"],
+                        plan["version"],
+                        now.isoformat(),
+                        expires.isoformat(),
+                    ),
+                )
+                if decision.decision == "granted":
+                    connection.execute(
+                        """
+                        INSERT INTO web_search_runs(
+                            run_id, request_id, consent_id, user_id, query_hash,
+                            status, provider, engine, model, redaction_count,
+                            started_at
+                        ) VALUES (?, ?, ?, ?, ?, 'AUTHORIZED', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            decision.request_id,
+                            consent_id,
+                            user_id,
+                            plan["query_hash"],
+                            plan["provider"],
+                            plan["engine"],
+                            plan["model"],
+                            plan["redaction_count"],
+                            now.isoformat(),
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE web_consents SET search_run_id = ?
+                        WHERE consent_id = ?
+                        """,
+                        (run_id, consent_id),
+                    )
+            except sqlite3.IntegrityError:
+                return {
+                    "request_id": decision.request_id,
+                    "status": "consent_rejected",
+                    "scope_status": "CONSENT_ALREADY_RECORDED",
+                    "message": "Quyết định consent cho câu hỏi này đã được ghi nhận.",
+                }
     audit(
         "web_consent",
         "consent",
         decision.decision,
-        {"scope": "single_query", "expires_at": expires.isoformat()},
+        {
+            "scope": "single_query",
+            "expires_at": expires.isoformat(),
+            "query_hash": plan["query_hash"],
+            "plan_version": plan["version"],
+        },
         request_id=decision.request_id,
         path=database_path,
     )
@@ -884,13 +1174,15 @@ def handle_consent(
             "trace": [_trace("consent", "denied"), _trace("web_search", "not_called")],
         }
 
-    # Backend authorization gate: only this exact request, user and unexpired record.
+    # Atomic authorization/consumption gate. Only one concurrent caller can move an
+    # authorized run to RUNNING.
     with db(database_path) as connection:
         valid_consent = connection.execute(
             """
             SELECT 1 FROM web_consents
             WHERE consent_id = ? AND request_id = ? AND user_id = ?
               AND status = 'granted' AND query_hash = ? AND expires_at > ?
+              AND search_query_hash = ? AND plan_version = ?
             """,
             (
                 consent_id,
@@ -898,8 +1190,28 @@ def handle_consent(
                 user_id,
                 _query_hash(request["question"]),
                 datetime.now(timezone.utc).isoformat(),
+                plan["query_hash"],
+                plan["version"],
             ),
         ).fetchone()
+        claimed = 0
+        if valid_consent:
+            cursor = connection.execute(
+                """
+                UPDATE web_search_runs SET status = 'RUNNING', started_at = ?
+                WHERE run_id = ? AND request_id = ? AND status = 'AUTHORIZED'
+                """,
+                (datetime.now(timezone.utc).isoformat(), run_id, decision.request_id),
+            )
+            claimed = cursor.rowcount
+            if claimed:
+                connection.execute(
+                    """
+                    UPDATE web_consents SET consumed_at = ?
+                    WHERE consent_id = ? AND consumed_at IS NULL
+                    """,
+                    (datetime.now(timezone.utc).isoformat(), consent_id),
+                )
     if not valid_consent:
         return {
             "request_id": decision.request_id,
@@ -907,18 +1219,31 @@ def handle_consent(
             "scope_status": "CONSENT_INVALID",
             "message": "Consent không hợp lệ hoặc đã hết hạn.",
         }
+    if not claimed:
+        return {
+            "request_id": decision.request_id,
+            "status": "consent_rejected",
+            "scope_status": "WEB_SEARCH_IN_PROGRESS",
+            "message": "Lượt Web Search này đã được tiến trình khác nhận xử lý.",
+        }
 
+    started = perf_counter()
+    metadata: dict[str, Any] = {}
     try:
-        missing = json.loads(request["missing_information"] or "[]")
-        web_context = (
-            "PDF đã cung cấp kiến thức nền. Chỉ bổ sung các khía cạnh còn thiếu: "
-            + ", ".join(missing[:8])
-            if missing
-            else "PDF không có đủ bằng chứng cho câu hỏi này."
+        web_result = generate_web_answer(
+            request["question"],
+            web_context,
+            evidence,
+            search_plan=plan,
         )
-        answer, web_citations, ai_mode = generate_web_answer(
-            request["question"], web_context, evidence
-        )
+        answer, web_citations, ai_mode = web_result
+        metadata = dict(getattr(web_result, "metadata", {}))
+        if metadata.get("query_hash") not in {None, plan["query_hash"]}:
+            raise OpenRouterError(
+                "WEB_QUERY_PLAN_MISMATCH",
+                "Truy vấn thực thi không khớp với kế hoạch đã consent.",
+                metadata=dict(metadata),
+            )
         local_section = (
             local_answer
             if local_answer.lstrip().startswith("## Theo tài liệu VLearn")
@@ -927,24 +1252,72 @@ def handle_consent(
         separated_answer = (
             f"{local_section}\n\n"
             "## Thông tin tham khảo bên ngoài\n\n"
-            f"{answer}"
+            f"{answer}\n\n"
+            "## Nguyên tắc đối chiếu\n\n"
+            "Nguồn web là thông tin tham khảo được trình bày riêng và không ghi đè "
+            "nội dung chính thức của khóa học. Khi làm bài theo khóa học, hãy ưu tiên "
+            "tài liệu và hướng dẫn của giảng viên."
         )
-        valid_web = [
-            citation
-            for citation in web_citations
-            if urlparse(citation.get("url", "")).scheme in {"http", "https"}
-        ]
+        valid_web = validate_web_citations(web_citations)
         if not valid_web:
-            raise RuntimeError(
-                "Live Web Search không trả về citation HTTP/HTTPS hợp lệ."
+            metadata["citation_count"] = 0
+            raise OpenRouterError(
+                "WEB_NO_TRUSTED_SOURCES",
+                "Live Web Search không trả về citation đạt source policy.",
+                metadata=dict(metadata),
             )
+        accessed_at = datetime.now(timezone.utc).isoformat()
+        for citation in valid_web:
+            citation["accessed_at"] = accessed_at
+        response_web = [
+            {
+                key: citation.get(key)
+                for key in (
+                    "source_type",
+                    "evidence_id",
+                    "url",
+                    "title",
+                    "published_at",
+                    "authority_score",
+                    "relationship",
+                    "accessed_at",
+                    "content_provider",
+                    "fetch_status",
+                )
+                if citation.get(key) is not None
+            }
+            for citation in valid_web
+        ]
+        answer_mode = "local_plus_web" if local_citations else "web_only"
+        response_payload = {
+            "request_id": decision.request_id,
+            "status": "answered",
+            "scope_status": request["scope_status"],
+            "answer_mode": answer_mode,
+            "answer": separated_answer,
+            "citations": local_citations + response_web,
+            "ai_mode": ai_mode,
+            "trace": [
+                _trace("consent", "granted"),
+                _trace("web_query_plan", "validated", redactions=plan["redaction_count"]),
+                _trace("web_search", "completed", sources=len(valid_web)),
+                _trace("source_policy", "passed"),
+                _trace("citation_validator", "passed"),
+            ],
+        }
+        latency_ms = round((perf_counter() - started) * 1000)
         with db(database_path) as connection:
             connection.executemany(
                 """
                 INSERT INTO retrieved_evidence(
-                    evidence_id, request_id, source_type, url, title,
-                    relevance_score, authority_score, selected_for_answer
-                ) VALUES (?, ?, 'web', ?, ?, 1, 0.8, 1)
+                    evidence_id, request_id, source_type, url, canonical_url,
+                    domain, title, content_hash, published_at, accessed_at,
+                    content_provider, fetch_status, relevance_score,
+                    authority_score, relationship,
+                    answer_evidence_id, selected_for_answer
+                ) VALUES (
+                    ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1
+                )
                 """,
                 [
                     (
@@ -954,65 +1327,190 @@ def handle_consent(
                         ),
                         decision.request_id,
                         citation["url"],
+                        citation["url"],
+                        citation.get("domain"),
                         citation.get("title"),
+                        citation.get("content_hash"),
+                        citation.get("published_at"),
+                        citation.get("accessed_at"),
+                        citation.get("content_provider"),
+                        citation.get("fetch_status"),
+                        citation.get("authority_score", 0.68),
+                        citation.get("relationship", "extends"),
+                        citation.get("evidence_id"),
                     )
                     for citation in valid_web
                 ],
             )
+            _save_web_fetch_attempts(
+                connection,
+                run_id,
+                decision.request_id,
+                list(metadata.get("fetch_attempts") or []),
+            )
             connection.execute(
                 """
-                UPDATE tutor_requests SET answer_mode = 'local_plus_web',
+                UPDATE tutor_requests SET answer_mode = ?,
                     model_version = ?, prompt_version = ?
                 WHERE request_id = ?
                 """,
                 (
+                    answer_mode,
                     ai_mode,
                     f"{LOCAL_PROMPT_VERSION}+{WEB_PROMPT_VERSION}",
                     decision.request_id,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE web_search_runs
+                SET status = 'SUCCEEDED', tool_calls = ?, result_count = ?,
+                    citation_count = ?, input_tokens = ?, output_tokens = ?,
+                    redaction_count = ?, latency_ms = ?, result_json = ?,
+                    fetch_provider = ?, fetch_count = ?,
+                    fetch_success_count = ?, fetch_credits = ?,
+                    fetch_cost_unknown_count = ?, completed_at = ?
+                WHERE run_id = ? AND status = 'RUNNING'
+                """,
+                (
+                    metadata.get("tool_calls", 1),
+                    metadata.get("result_count", len(valid_web)),
+                    len(valid_web),
+                    metadata.get("input_tokens", 0),
+                    metadata.get("output_tokens", 0),
+                    metadata.get("redaction_count", plan["redaction_count"]),
+                    latency_ms,
+                    json.dumps(response_payload, ensure_ascii=False),
+                    metadata.get("fetch_provider"),
+                    metadata.get("fetch_count", 0),
+                    metadata.get("fetch_success_count", 0),
+                    metadata.get("fetch_credits", 0),
+                    metadata.get("fetch_cost_unknown_count", 0),
+                    accessed_at,
+                    run_id,
                 ),
             )
         audit(
             "web_search",
             "web_retrieval",
             "success",
-            {"citation_count": len(valid_web)},
+            {
+                "run_id": run_id,
+                "citation_count": len(valid_web),
+                "tool_calls": metadata.get("tool_calls", 1),
+                "latency_ms": latency_ms,
+                "query_hash": plan["query_hash"],
+                "fetch_provider": metadata.get("fetch_provider"),
+                "fetch_count": metadata.get("fetch_count", 0),
+                "fetch_success_count": metadata.get(
+                    "fetch_success_count", 0
+                ),
+                "fetch_credits": metadata.get("fetch_credits", 0),
+                "fetch_cost_unknown_count": metadata.get(
+                    "fetch_cost_unknown_count", 0
+                ),
+            },
             request_id=decision.request_id,
             path=database_path,
         )
-        return {
-            "request_id": decision.request_id,
-            "status": "answered",
-            "scope_status": request["scope_status"],
-            "answer_mode": "local_plus_web",
-            "answer": separated_answer,
-            "citations": local_citations + valid_web,
-            "ai_mode": ai_mode,
-            "trace": [
-                _trace("consent", "granted"),
-                _trace("web_search", "completed", sources=len(valid_web)),
-                _trace("citation_validator", "passed"),
-            ],
-        }
+        return response_payload
     except Exception as exc:
-        audit(
-            "web_search",
-            "web_retrieval",
-            "failed",
-            {"error": str(exc)[:500]},
-            request_id=decision.request_id,
-            path=database_path,
+        latency_ms = round((perf_counter() - started) * 1000)
+        failure_metadata = dict(metadata)
+        if isinstance(exc, OpenRouterError):
+            failure_metadata.update(exc.metadata)
+        error_code = (
+            exc.code if isinstance(exc, OpenRouterError) else "WEB_INTERNAL_ERROR"
         )
-        return {
+        client_message = (
+            str(exc)
+            if isinstance(exc, OpenRouterError)
+            else "Live Web Search không thể hoàn tất; hệ thống giữ nguyên câu trả lời local."
+        )
+        failure_payload = {
             "request_id": decision.request_id,
             "status": "web_error",
             "scope_status": request["scope_status"],
             "answer_mode": "local_limited",
             "answer": local_answer,
-            "message": str(exc),
+            "message": client_message,
             "citations": local_citations,
             "ai_mode": request["model_version"],
             "trace": [
                 _trace("consent", "granted"),
-                _trace("web_search", "failed"),
+                _trace("web_search", "failed", error_code=error_code),
             ],
         }
+        with db(database_path) as connection:
+            _save_web_fetch_attempts(
+                connection,
+                run_id,
+                decision.request_id,
+                list(failure_metadata.get("fetch_attempts") or []),
+            )
+            connection.execute(
+                """
+                UPDATE web_search_runs
+                SET status = 'FAILED', error_code = ?, tool_calls = ?,
+                    result_count = ?, citation_count = ?, input_tokens = ?,
+                    output_tokens = ?, redaction_count = ?, latency_ms = ?,
+                    result_json = ?, fetch_provider = ?, fetch_count = ?,
+                    fetch_success_count = ?, fetch_credits = ?,
+                    fetch_cost_unknown_count = ?, completed_at = ?
+                WHERE run_id = ? AND status = 'RUNNING'
+                """,
+                (
+                    error_code,
+                    failure_metadata.get("tool_calls", 0),
+                    failure_metadata.get("result_count", 0),
+                    failure_metadata.get("citation_count", 0),
+                    failure_metadata.get("input_tokens", 0),
+                    failure_metadata.get("output_tokens", 0),
+                    failure_metadata.get(
+                        "redaction_count", plan["redaction_count"]
+                    ),
+                    latency_ms,
+                    json.dumps(failure_payload, ensure_ascii=False),
+                    failure_metadata.get("fetch_provider"),
+                    failure_metadata.get("fetch_count", 0),
+                    failure_metadata.get("fetch_success_count", 0),
+                    failure_metadata.get("fetch_credits", 0),
+                    failure_metadata.get(
+                        "fetch_cost_unknown_count", 0
+                    ),
+                    datetime.now(timezone.utc).isoformat(),
+                    run_id,
+                ),
+            )
+        audit(
+            "web_search",
+            "web_retrieval",
+            "failed",
+            {
+                "run_id": run_id,
+                "error_code": error_code,
+                "error_type": type(exc).__name__,
+                "latency_ms": latency_ms,
+                "tool_calls": failure_metadata.get("tool_calls", 0),
+                "result_count": failure_metadata.get("result_count", 0),
+                "citation_count": failure_metadata.get(
+                    "citation_count", 0
+                ),
+                "input_tokens": failure_metadata.get("input_tokens", 0),
+                "output_tokens": failure_metadata.get(
+                    "output_tokens", 0
+                ),
+                "redaction_count": failure_metadata.get(
+                    "redaction_count", plan["redaction_count"]
+                ),
+                "fetch_provider": failure_metadata.get("fetch_provider"),
+                "fetch_count": failure_metadata.get("fetch_count", 0),
+                "fetch_credits": failure_metadata.get("fetch_credits", 0),
+                "fetch_cost_unknown_count": failure_metadata.get(
+                    "fetch_cost_unknown_count", 0
+                ),
+            },
+            request_id=decision.request_id,
+            path=database_path,
+        )
+        return failure_payload

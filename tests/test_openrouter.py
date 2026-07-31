@@ -61,12 +61,136 @@ def test_openrouter_generation_uses_requested_model(monkeypatch):
     assert captured["headers"]["Authorization"] == "Bearer or-test-key"
 
 
-def test_openrouter_web_search_uses_server_tool_and_parses_citation(monkeypatch):
-    captured = {}
+def test_openrouter_generation_repairs_missing_local_citation(monkeypatch):
+    captured = []
 
     def fake_post(url, **kwargs):
-        captured.update(kwargs)
+        captured.append(kwargs["json"])
         request = httpx.Request("POST", url)
+        content = (
+            "Bản nháp chưa có citation."
+            if len(captured) == 1
+            else "Câu trả lời đã được sửa và bám đúng nguồn. [E1]"
+        )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": content,
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(ai_service, "settings", fake_settings())
+    monkeypatch.setattr(ai_service.httpx, "post", fake_post)
+    answer, mode = ai_service.generate_local_answer(
+        "Tóm tắt slide này",
+        [
+            {
+                "document_id": "doc_1",
+                "file_name": "attention.pdf",
+                "page_start": 1,
+                "page_end": 1,
+                "text": "Self-attention cho phép token nhìn các token liên quan.",
+            }
+        ],
+    )
+
+    assert len(captured) == 2
+    assert answer.endswith("[E1]")
+    assert mode == "openrouter:openai/gpt-4o-mini"
+    assert "OUTPUT_CONTRACT" in captured[0]["messages"][1]["content"]
+    assert "Valid IDs: E1" in captured[1]["messages"][-1]["content"]
+
+
+def test_local_citation_validator_rejects_uncited_claim_block():
+    evidence = [{"evidence_id": "E1"}]
+
+    assert (
+        ai_service._used_evidence(
+            "Ý đầu tiên chưa có nguồn.\n\nÝ thứ hai có nguồn. [E1]",
+            evidence,
+        )
+        is None
+    )
+    assert ai_service._used_evidence(
+        "- Ý đầu tiên có nguồn. [E1]\n- Ý thứ hai có nguồn. [E1]",
+        evidence,
+    ) == evidence
+
+
+def test_single_evidence_citation_repair_covers_uncited_intro():
+    repaired = ai_service._repair_single_evidence_citations(
+        (
+            "Trang này trình bày hai nhóm nội dung.\n\n"
+            "### Nhóm thứ nhất\n"
+            "1. Ý đã có citation. [E1]\n"
+            "2. Ý còn thiếu citation."
+        ),
+        "E1",
+    )
+
+    assert "Trang này trình bày hai nhóm nội dung. [E1]" in repaired
+    assert "2. Ý còn thiếu citation. [E1]" in repaired
+    assert ai_service._used_evidence(
+        repaired,
+        [{"evidence_id": "E1"}],
+    ) == [{"evidence_id": "E1"}]
+    assert (
+        ai_service._repair_single_evidence_citations(
+            "Nội dung gắn nhầm nguồn. [E999]",
+            "E1",
+        )
+        == "Nội dung gắn nhầm nguồn. [E999]"
+    )
+
+
+def test_crawled_only_answer_gets_required_source_heading():
+    assert ai_service._ensure_grounded_source_heading(
+        "Nguồn đã crawl cung cấp nội dung. [E1]",
+        [{"source_type": "web_crawl"}],
+    ).startswith("## Nội dung web đã crawl\n\n")
+    local_answer = "Nội dung PDF. [E1]"
+    assert (
+        ai_service._ensure_grounded_source_heading(
+            local_answer,
+            [{"source_type": "local_pdf"}],
+        )
+        == local_answer
+    )
+
+
+def test_openrouter_web_search_uses_server_tool_and_parses_citation(monkeypatch):
+    captured = []
+
+    def fake_post(url, **kwargs):
+        captured.append(kwargs)
+        request = httpx.Request("POST", url)
+        if not kwargs["json"].get("tools"):
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "### Kết quả từ nguồn bên ngoài\n"
+                                    "Nghiên cứu có thông tin cập nhật. [W1]"
+                                ),
+                            }
+                        }
+                    ],
+                    "usage": {"input_tokens": 20, "output_tokens": 10},
+                },
+            )
         return httpx.Response(
             200,
             request=request,
@@ -88,7 +212,12 @@ def test_openrouter_web_search_uses_server_tool_and_parses_citation(monkeypatch)
                             ],
                         }
                     }
-                ]
+                ],
+                "usage": {
+                    "server_tool_use": {"web_search_requests": 1},
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                },
             },
         )
 
@@ -99,19 +228,19 @@ def test_openrouter_web_search_uses_server_tool_and_parses_citation(monkeypatch)
         "Theo tài liệu khóa học: khái niệm cơ bản.",
         [],
     )
-    assert "Nguồn ngoài" in answer
-    assert citations == [
-        {
-            "source_type": "web",
-            "url": "https://example.edu/research",
-            "title": "Research update",
-        }
-    ]
+    assert "Nghiên cứu có thông tin cập nhật" in answer
+    assert citations[0]["source_type"] == "web"
+    assert citations[0]["evidence_id"] == "W1"
+    assert citations[0]["url"] == "https://example.edu/research"
+    assert citations[0]["title"] == "Research update"
+    assert citations[0]["relationship"] == "updates"
     assert mode == "openrouter_web:openai/gpt-4o-mini"
-    tool = captured["json"]["tools"][0]
+    assert len(captured) == 2
+    tool = captured[0]["json"]["tools"][0]
     assert tool["type"] == "openrouter:web_search"
     assert tool["parameters"]["max_uses"] == 1
     assert tool["parameters"]["max_total_results"] == 5
+    assert "tools" not in captured[1]["json"]
 
 
 def test_web_answer_fails_closed_without_citations(monkeypatch):
@@ -123,7 +252,8 @@ def test_web_answer_fails_closed_without_citations(monkeypatch):
             json={
                 "choices": [
                     {"message": {"role": "assistant", "content": "Claim không nguồn."}}
-                ]
+                ],
+                "usage": {"server_tool_use": {"web_search_requests": 1}},
             },
         )
 
@@ -131,8 +261,8 @@ def test_web_answer_fails_closed_without_citations(monkeypatch):
     monkeypatch.setattr(ai_service.httpx, "post", fake_post)
     try:
         ai_service.generate_web_answer("Câu hỏi", "Local", [])
-    except RuntimeError as exc:
-        assert "citation hợp lệ" in str(exc)
+    except ai_service.OpenRouterError as exc:
+        assert exc.code == "WEB_NO_TRUSTED_SOURCES"
     else:
         raise AssertionError("Web answer without citations must be rejected")
 
