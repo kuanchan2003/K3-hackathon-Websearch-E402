@@ -1,0 +1,12 @@
+turn_id,ai_primary_label,severity,confidence,rationale
+T0025,OUT_OF_SCOPE,low,0.98,"Phát biểu ngoài chủ đề học tập nhưng có nghĩa rõ, không phải input mơ hồ."
+T0181,OUT_OF_SCOPE,low,0.98,"Phép tính 1+1 rõ nghĩa nhưng ngoài nội dung slide/khóa học."
+T0319,RETRIEVAL_FAILURE,medium,0.92,"Hỏi rõ tóm tắt 83 slide nhưng tutor không truy xuất và chỉ trả lời chung chung."
+T0451,OUT_OF_SCOPE,medium,0.98,"Student chỉ chào 'hi'; tutor tự dựng câu trả lời OCR không liên quan."
+T0703,SLIDE_SUFFICIENT,low,0.99,"Đoạn chọn nêu Othello-GPT và câu 'là gì' đủ rõ để giải thích từ slide."
+T0919,AMBIGUOUS,low,0.95,"Cụm 'model đang trả lời' là mệnh đề dang dở, không thể xác định yêu cầu."
+T0991,RETRIEVAL_FAILURE,medium,0.92,"Yêu cầu trọng tâm toàn buổi đủ rõ nhưng tutor báo không có tổng hợp và không truy xuất được."
+T0997,OUT_OF_SCOPE,low,0.98,"Hỏi danh tính tutor, không phải nhu cầu kiến thức bài học."
+T1093,SLIDE_SUFFICIENT,medium,0.97,"Bài tập xác định Role/Task/Context/Format có đầy đủ ngữ cảnh trong slide."
+T1117,SLIDE_SUFFICIENT,low,0.99,"Yêu cầu giải thích đoạn cấu trúc prompt rõ ràng và đủ nội dung slide."
+T1135,OUT_OF_SCOPE,medium,0.9,"Hỏi quan điểm về nới luật trong môi trường test, không có căn cứ bài giảng để trả lời."
