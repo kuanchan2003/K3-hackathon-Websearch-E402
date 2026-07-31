@@ -1,0 +1,4 @@
+session_id,tester_name,tester_role,willing_user_cp1,task,observation,verbatim_quote,severity,change_decision
+V001,Hùng,Học viên ngoài nhóm,yes,Task cụ thể chưa được ghi nhận,Chưa có log quan sát thao tác,"Q1: Giao diện hơi khó nhìn | Q2: OK vì đã có nguồn chính thống | Q3: Có",unrated,fix_before_demo: cải thiện độ dễ nhìn của giao diện
+V002,Đức,Học viên ngoài nhóm,yes,Task cụ thể chưa được ghi nhận,Chưa có log quan sát thao tác,"Q1: Trả lời chậm | Q2: có vì nguồn chích dẫn đầy đủ | Q3: Có",unrated,implemented: hiện tin nhắn người dùng ngay và thêm trạng thái xử lý trước khi AI trả lời
+V003,Nguyễn Mạnh Hiệp,Học viên ngoài nhóm,no,Task cụ thể chưa được ghi nhận,Chưa có log quan sát thao tác,"Q1: Tốc độ phản hồi | Q2: Khá đáng tin, vì có nguồn | Q3: Có",unrated,implemented: cache trang PDF và tách lượt gửi tin nhắn khỏi lượt gọi router/Search API
